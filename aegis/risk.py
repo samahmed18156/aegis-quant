@@ -112,7 +112,11 @@ class PortfolioRiskFirewall:
             self._bump_veto("KILL_SWITCH_LOCKED")
             return RiskVerdict(False, False, 0.0, "KILL_SWITCH_LOCKED", 0.0, 0.0, 0.0)
 
-        # 2. Rolling 24h Drawdown Kill-Switch & Progressive Throttle
+        # 1b. Sniper Concurrency Cap: concentrate capital strictly into Top-N highest-conviction pairs!
+        max_legs = 4 if eq < 400.0 else (inv.max_open_pairs * 2)
+        if len(positions) >= max_legs:
+            self._bump_veto("MAX_CONCURRENT_PAIRS_ACTIVE")
+            return RiskVerdict(False, False, 0.0, f"MAX_PAIRS_ACTIVE ({len(positions)//2}/{max_legs//2})", 0.0, 0.0, 1.0)
         dd_pct = max(0.0, (high_water_24h - eq) / max(high_water_24h, 1.0))
         if dd_pct >= inv.max_daily_drawdown_pct:
             self._bump_veto("MAX_DAILY_DRAWDOWN")
@@ -169,7 +173,8 @@ class PortfolioRiskFirewall:
             )
 
         # 6. Shadow Quarantine routing (Zero real capital exposed, full live book virtual tracking)
-        target_notional = eq * sig.kelly_fraction * dd_mult
+        min_exchange_floor = 12.0 if eq < 400.0 else 95.0
+        target_notional = max(eq * sig.kelly_fraction * dd_mult, min_exchange_floor)
         target_notional = min(target_notional, eq * inv.max_single_position_pct)
 
         if pod_is_shadow:
@@ -185,10 +190,11 @@ class PortfolioRiskFirewall:
             )
 
         # 7. Gross Account Leverage & Net BTC Beta Correlation Firewall
+        min_notional_floor = 11.0 if eq < 400.0 else 50.0
         exp = self.compute_portfolio_exposures(positions, eq)
         avail_notional = max(0.0, eq * inv.max_account_leverage - exp["gross_notional_usd"] - resting_notional_usd)
         target_notional = min(target_notional, avail_notional)
-        if target_notional < 50.0:
+        if target_notional < min_notional_floor:
             self._bump_veto("MAX_LEVERAGE_CEILING")
             return RiskVerdict(
                 False,
@@ -200,16 +206,18 @@ class PortfolioRiskFirewall:
                 round(dd_mult, 3),
             )
 
-        trade_signed_beta_usd = sign * target_notional * slot.btc_beta
+        # Atomic auto-hedged pairs self-neutralize beta upon fill; unhedged legs carry full directional beta!
+        effective_beta = (0.05 * slot.btc_beta) if sig.pair_hedge_symbol else slot.btc_beta
+        trade_signed_beta_usd = sign * target_notional * effective_beta
         current_beta_usd = exp["net_btc_beta_usd"]
         proj_beta_usd = current_beta_usd + trade_signed_beta_usd
         max_beta_usd = eq * inv.max_net_btc_beta_pct
 
-        # Allow trades that REDUCE portfolio net beta; clamp or veto trades pushing beyond +-35% BTC Beta cap
+        # Allow trades that REDUCE portfolio net beta; clamp or veto trades pushing beyond +-12% BTC Beta cap
         if abs(proj_beta_usd) > max_beta_usd and abs(proj_beta_usd) > abs(current_beta_usd):
             headroom_beta_usd = max(0.0, max_beta_usd - abs(current_beta_usd))
-            clipped_notional = headroom_beta_usd / max(slot.btc_beta, 0.25)
-            if clipped_notional < 50.0:
+            clipped_notional = headroom_beta_usd / max(effective_beta, 0.25)
+            if clipped_notional < min_notional_floor:
                 self._bump_veto("PORTFOLIO_BTC_BETA_CAP")
                 return RiskVerdict(
                     False,
@@ -221,7 +229,7 @@ class PortfolioRiskFirewall:
                     round(dd_mult, 3),
                 )
             target_notional = clipped_notional
-            proj_beta_usd = current_beta_usd + sign * target_notional * slot.btc_beta
+            proj_beta_usd = current_beta_usd + sign * target_notional * effective_beta
 
         self.total_approved += 1
         return RiskVerdict(

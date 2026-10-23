@@ -74,8 +74,9 @@ class ExchangeCredentials(BaseModel):
 class RiskInvariants(BaseModel):
     """Hard-coded Risk Firewall & Sentinel invariants. Strategy code cannot override ceilings."""
     initial_equity_usd: float = float(os.getenv("AEGIS_INITIAL_EQUITY", "10000.0"))
+    max_open_pairs: int = 3                           # Concentrates capital into Top-3 A++ ONNX pairs (2 in $150 Micro Mode)
     max_account_leverage: float = 1.5                 # Conservative gross notional ceiling
-    max_single_position_pct: float = 0.12             # Max 12% of equity per leg
+    max_single_position_pct: float = 0.16             # Allows clean $22-$25 legs on $150 Micro Mode & tight sizing on $10k
     max_net_btc_beta_pct: float = 0.12                # Strict ±12% Market-Neutral Beta Firewall (blocks naked directional risk!)
     max_daily_drawdown_pct: float = 0.030             # 3.0% 24h loss triggers automatic Sentinel Kill-Switch
     drawdown_throttle_start_pct: float = 0.015        # Scale Kelly down linearly starting at 1.5% drawdown
@@ -124,9 +125,9 @@ class EngineConfig(BaseModel):
     meta_prob_threshold: float = 0.60                 # Sniper threshold: only high-conviction A+ ONNX setups
     pod_weights: Dict[str, float] = Field(
         default_factory=lambda: {
-            "LIQ_EXHAUSTION": 1.0,
-            "CROSS_SECTIONAL_PAIRS": 1.0,
-            "FUNDING_CARRY_TILT": 0.85,
+            "LIQ_EXHAUSTION": 1.15,
+            "CROSS_SECTIONAL_PAIRS": 1.10,
+            "FUNDING_CARRY_TILT": 0.70,
         }
     )
     credentials: ExchangeCredentials = Field(default_factory=ExchangeCredentials)

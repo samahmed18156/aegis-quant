@@ -431,7 +431,7 @@
     <div class="brand">
       <div class="brand-mark">AQ</div>
       <div>
-        <div class="brand-title">AEGIS-QUANT <span class="muted mono" style="font-size:12px;">v2.6</span></div>
+        <div class="brand-title">AEGIS-QUANT <span class="muted mono" style="font-size:12px;">v2.7</span></div>
         <div class="brand-sub">24/7 Cloud Live Site • Native Singapore/Tokyo Mesh • PIN-Protected Controls</div>
       </div>
     </div>
@@ -900,17 +900,24 @@
 
         <div class="card">
           <div class="card-header">
-            <div class="card-title">24/7 Free Cloud Hosting (Render Singapore + UptimeRobot)</div>
+            <div class="card-title">24/7 Free Cloud Hosting &amp; $150 Real Micro-Account Preset</div>
           </div>
           <div class="card-body">
             <p style="color:var(--text-secondary);margin-bottom:12px;">
-              Your live site runs 24/7 in <strong>Singapore</strong> (~15ms direct latency to Binance &amp; Bybit — PC and VS Code can stay completely turned off!). Viewing stats on your phone or laptop is open, while all control buttons are locked behind your secret <code>AEGIS_PIN</code>.
+              Switch paper simulation balance anytime between <strong>$150 Real Micro-Account Mode</strong> (uses $5-min coins like SOL/XRP, max 2 hedged pairs, exact Bybit lot sizing!) and <strong>$10,000 Institutional Mode</strong>:
             </p>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px;">
+              <button type="button" class="btn btn-emerald" onclick="switchCapitalPreset(150)">
+                🎯 Test $150 Real Micro Mode
+              </button>
+              <button type="button" class="btn btn-cyan" onclick="switchCapitalPreset(10000)">
+                🏛️ Test $10,000 Institutional Mode
+              </button>
+            </div>
             <pre class="code-block"># Keep-Awake URL for UptimeRobot (HTTP(s) Monitor every 5 mins - Free):
-https://YOUR-SITE-NAME.onrender.com/api/health
+https://aegis-quant-live-4xjk.onrender.com/api/health
 
-# Anytime you want a manual checkpoint snapshot on your phone or PC:
-# Click [💾 Backup] in the top bar (1 tap), and [📂 Restore] if redeploying!</pre>
+# Tip: Before pushing updates, click [💾 Backup] top-right, then [📂 Restore] after redeploy!</pre>
           </div>
         </div>
       </div>
@@ -1634,6 +1641,18 @@ https://YOUR-SITE-NAME.onrender.com/api/health
       ctx.fillText("● Original Diagram Bot (RSI + Market Taker)", pad.l + 295, 16);
       ctx.fillStyle = "#94a3b8";
       ctx.fillText("● Equal-Weight Crypto Basket", pad.l + 580, 16);
+    }
+
+    async function switchCapitalPreset(amount) {
+      const r = await protectedPost("/api/config/capital", { initial_equity_usd: Number(amount) });
+      if (r && r.ok) {
+        const d = await r.json();
+        showToast(
+          d.micro_mode
+            ? `🎯 Switched to $${amount} Real Micro-Account Mode (SOL/XRP hedges, max 2 pairs, exact lot rules)!`
+            : `🏛️ Switched to $${Number(amount).toLocaleString()} Institutional Simulation Mode!`
+        );
+      }
     }
 
     async function saveCredentials() {

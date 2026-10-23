@@ -21,7 +21,7 @@ from aegis.risk import PortfolioRiskFirewall
 from aegis.sensory import SensoryCortex
 from aegis.telemetry import MarkoutAndShadowTelemetry
 
-VERSION_TAG = "2.6"
+VERSION_TAG = "2.7"
 
 
 class AegisQuantEngine:
@@ -78,6 +78,7 @@ class AegisQuantEngine:
             "version": VERSION_TAG,
             "saved_ts": time.time(),
             "mode": self.config.mode.value,
+            "initial_equity_usd": round(self.config.risk.initial_equity_usd, 2),
             "high_water_24h": round(self.high_water_24h, 4),
             "pod_weights": dict(self.config.pod_weights),
             "pod_shadow_mode": dict(self.brain.pod_shadow_mode),
@@ -88,6 +89,8 @@ class AegisQuantEngine:
     def restore_state_bundle(self, bundle: Dict[str, Any]) -> None:
         if not isinstance(bundle, dict):
             return
+        if "initial_equity_usd" in bundle:
+            self.config.risk.initial_equity_usd = max(50.0, float(bundle["initial_equity_usd"]))
         if "ems" in bundle and isinstance(bundle["ems"], dict):
             self.ems.restore_checkpoint(bundle["ems"])
         if "high_water_24h" in bundle:
@@ -232,14 +235,21 @@ class AegisQuantEngine:
         interval = max(0.25, self.config.decision_interval_ms / 1000.0)
         while not self.stop_event.is_set():
             await asyncio.sleep(interval)
-            slots = self.ring.read_coherent_snapshot()
+            dirty_slots = self.ring.read_coherent_snapshot()
+            if not dirty_slots:
+                continue
+
+            # Pass the FULL 20-coin universe snapshot coherently so BTC Beta,hurst & Cross-Sectional Z-scores
+            # ALWAYS evaluate across all 20 liquid majors simultaneously (not just dirty ticks)!
+            universe_syms = self.sensory.universe or list(self.ring.slots.keys())
+            slots = [self.ring.slots[s] for s in universe_syms if s in self.ring.slots]
             if not slots:
                 continue
 
             open_syms = set(self.ems.positions.keys()) | {
                 o.symbol for o in self.ems.active_orders.values() if o.intent == "ENTRY"
             }
-            signals = self.brain.evaluate(slots, open_syms)
+            signals = self.brain.evaluate(slots, open_syms, equity_usd=self.current_equity_usd)
             btc_slot = self.ring.slots.get("BTCUSDT")
             btc_mid = btc_slot.mid_price if btc_slot else 0.0
 
@@ -748,9 +758,33 @@ def create_web_app(engine: AegisQuantEngine) -> web.Application:
             }
         )
 
+    async def set_capital_handler(request: web.Request) -> web.Response:
+        denied = check_pin_or_reject(request)
+        if denied:
+            return denied
+        body = await request.json() if request.can_read_body else {}
+        cap = max(60.0, min(1_000_000.0, float(body.get("initial_equity_usd", 150.0))))
+        # Cleanly close existing virtual positions, reset ledger cleanly to the new starting balance, and checkpoint
+        engine.ems.emergency_flatten_all(reason=f"CAPITAL_PRESET_SWITCH_{int(cap)}")
+        engine.ems.realized_pnl_usd = 0.0
+        engine.ems.fees_paid_usd = 0.0
+        engine.ems.maker_fee_saved_usd = 0.0
+        engine.ems.total_maker_fills = 0
+        engine.ems.total_taker_fills = 0
+        engine.ems.toxic_cancels_count = 0
+        engine.ems.toxic_adverse_saved_usd = 0.0
+        engine.ems.closed_trades.clear()
+        engine.config.risk.initial_equity_usd = cap
+        engine.high_water_24h = cap
+        engine.equity_history.clear()
+        engine.config.killswitch_path.unlink(missing_ok=True)
+        await engine.save_cloud_checkpoint()
+        return web.json_response({"ok": True, "initial_equity_usd": cap, "micro_mode": cap < 400.0})
+
     app.router.add_get("/", index_handler)
     app.router.add_get("/api/health", health_handler)
     app.router.add_post("/api/auth/verify", auth_verify_handler)
+    app.router.add_post("/api/config/capital", set_capital_handler)
     app.router.add_get("/api/state", state_handler)
     app.router.add_get("/api/state/backup", backup_state_handler)
     app.router.add_post("/api/state/restore", restore_state_handler)

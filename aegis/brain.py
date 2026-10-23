@@ -254,38 +254,54 @@ class HierarchicalBrain:
     @staticmethod
     def update_btc_betas(slots: List[MarketStateSlot]) -> None:
         btc = next((s for s in slots if s.symbol == "BTCUSDT"), None)
-        if btc is None or len(btc.dollar_bars) < 30:
-            return
-        btc_closes = np.array([b.close for b in btc.dollar_bars], dtype=np.float64)
-        btc_ret = np.diff(np.log(np.maximum(btc_closes, 1e-9)))
-        btc.btc_beta = 1.0
+        if btc is not None:
+            btc.btc_beta = 1.0
+        btc_vol = max(btc.realized_vol_annual, 0.28) if (btc and btc.realized_vol_annual > 0.05) else 0.42
+
+        # Build clock-bucketed (10s bins) BTC log-price map so covariance is strictly time-synchronized
+        btc_bins: Dict[int, float] = {}
+        if btc and len(btc.mid_history) >= 15:
+            for ts, px in btc.mid_history:
+                if px > 0:
+                    btc_bins[int(ts // 10)] = math.log(px)
+
+        sorted_b_keys = sorted(btc_bins.keys())
 
         for s in slots:
             if s.symbol == "BTCUSDT":
                 continue
-            if len(s.dollar_bars) < 30:
-                s.btc_beta = 1.15
-                continue
-            c = np.array([b.close for b in s.dollar_bars], dtype=np.float64)
-            r = np.diff(np.log(np.maximum(c, 1e-9)))
-            n = min(len(btc_ret), len(r), 80)
-            if n < 20:
-                continue
-            br = btc_ret[-n:]
-            ar = r[-n:]
-            var_b = float(np.var(br))
-            if var_b > 1e-12:
-                cov = float(np.cov(ar, br)[0, 1])
-                s.btc_beta = round(max(0.25, min(2.60, cov / var_b)), 3)
+            alt_vol = s.realized_vol_annual if s.realized_vol_annual > 0.05 else btc_vol * 1.15
+            vol_ratio = max(0.32, min(2.35, alt_vol / max(btc_vol, 0.15)))
+
+            emp_beta: Optional[float] = None
+            if len(sorted_b_keys) >= 16 and len(s.mid_history) >= 16:
+                alt_bins: Dict[int, float] = {}
+                for ts, px in s.mid_history:
+                    if px > 0:
+                        alt_bins[int(ts // 10)] = math.log(px)
+                common = [k for k in sorted_b_keys if k in alt_bins]
+                if len(common) >= 14:
+                    b_seq = np.diff([btc_bins[k] for k in common[-80:]])
+                    a_seq = np.diff([alt_bins[k] for k in common[-80:]])
+                    vb = float(np.var(b_seq))
+                    if vb > 1e-11:
+                        cov = float(np.cov(a_seq, b_seq)[0, 1])
+                        emp_beta = max(0.25, min(2.50, cov / vb))
+
+            # Blend synchronized return beta with Parkinson volatility ratio so quiet BTC periods
+            # still size high-volatility alts (INJ, ARB, SUI) vs low-volatility alts (TRX, BNB) accurately!
+            blended = (0.55 * emp_beta + 0.45 * vol_ratio) if emp_beta is not None else (0.82 * vol_ratio)
+            s.btc_beta = round(max(0.30, min(2.40, blended)), 3)
 
     def classify_regimes(self, slots: List[MarketStateSlot]) -> str:
-        self.update_btc_betas(slots)
-        counts = {"QUIET_RANGE": 0, "IMPULSE_TREND": 0, "LIQUIDATION_CASCADE": 0, "TOXIC_ILLIQUID": 0}
         for s in slots:
             h, ann_vol, vol_z = self.compute_hurst_and_vol(s)
             s.hurst_exponent = h
             s.realized_vol_annual = ann_vol
             s.vol_zscore = vol_z
+        self.update_btc_betas(slots)
+        counts = {"QUIET_RANGE": 0, "IMPULSE_TREND": 0, "LIQUIDATION_CASCADE": 0, "TOXIC_ILLIQUID": 0}
+        for s in slots:
 
             liq_total = s.liq_long_usd_60s + s.liq_short_usd_60s
             if s.spread_bps > self.config.risk.max_spread_bps or s.feed_latency_ms > self.config.risk.max_feed_staleness_ms:
@@ -325,17 +341,23 @@ class HierarchicalBrain:
         slots: List[MarketStateSlot],
         open_symbols: set[str],
         now_s: Optional[float] = None,
+        equity_usd: float = 10_000.0,
     ) -> List[AlphaSignal]:
         now = now_s if now_s is not None else time.time()
         self.classify_regimes(slots)
         btc_impulse_bps = self._btc_recent_impulse_bps(slots)
         candidates: List[AlphaSignal] = []
 
+        # Micro-Account Mode (<$400 capital): route anchor hedges to $5-min SOL/XRP instead of $100-min BTC/ETH!
+        is_micro = equity_usd < 400.0
+        high_min_lot_coins = {"BTCUSDT", "ETHUSDT"} if is_micro else set()
+        default_hedge_sym = "SOLUSDT" if is_micro else "BTCUSDT"
+
         # ------------------------------------------------------------------
         # POD 1: LIQ_EXHAUSTION (OI Flush + Spot CVD Absorption Sniper)
         # ------------------------------------------------------------------
         for s in slots:
-            if s.symbol in open_symbols or s.regime == "TOXIC_ILLIQUID":
+            if s.symbol in open_symbols or s.symbol in high_min_lot_coins or s.regime == "TOXIC_ILLIQUID":
                 continue
             # Hard regime discipline: NEVER fade persistent trends without forced OI liquidation flush
             if s.regime == "IMPULSE_TREND" and s.oi_delta_pct > -2.5:
@@ -352,8 +374,9 @@ class HierarchicalBrain:
             # Reclaim / Absorption confirmation: never buy mid-waterfall without positive order-flow reclaim
             reclaim_up = bars[-1].close >= bars[-1].open or s.ofi_z > 0.15
             reclaim_dn = bars[-1].close <= bars[-1].open or s.ofi_z < -0.15
+            hedge_sym = ("XRPUSDT" if s.symbol == "SOLUSDT" else default_hedge_sym)
 
-            # Long Exhaustion: deep capitulation discount + (OI flush OR Spot CVD + Microprice absorption) + auto BTC hedge
+            # Long Exhaustion: deep capitulation discount + (OI flush OR Spot CVD + Microprice absorption) + auto hedge
             if dislocation_bps < -52.0 and reclaim_up and (liq_flush_score > 0.8 or (s.cvd_divergence > 0.15 and s.microprice_skew_bps > -0.2)):
                 strength = min(3.0, abs(dislocation_bps) / 45.0 + liq_flush_score * 0.35 + max(0.0, s.cvd_divergence))
                 edge_bps = min(65.0, max(28.0, abs(dislocation_bps) * 0.50 + liq_flush_score * 4.5))
@@ -366,14 +389,14 @@ class HierarchicalBrain:
                     stop_bps=90.0,
                     btc_imp_bps=btc_impulse_bps,
                     regime_align=1.0 if s.regime in ("LIQUIDATION_CASCADE", "QUIET_RANGE") else -1.0,
-                    pair_group_id=f"EXH_{int(now)}_{s.symbol[:-4]}" if s.symbol != "BTCUSDT" else None,
+                    pair_group_id=f"EXH_{int(now)}_{s.symbol[:-4]}" if s.symbol != hedge_sym else None,
                     rationale=(
-                        f"Deep Capitulation {dislocation_bps:.1f}bps vs VWAP + Auto-BTC Hedge | "
+                        f"Deep Capitulation {dislocation_bps:.1f}bps vs VWAP + Auto-{hedge_sym[:-4]} Hedge | "
                         f"OI {s.oi_delta_pct:+.2f}% | CVD Div {s.cvd_divergence:+.2f}"
                     ),
                 )
-                if s.symbol != "BTCUSDT":
-                    sig_p1.pair_hedge_symbol = "BTCUSDT"
+                if s.symbol != hedge_sym:
+                    sig_p1.pair_hedge_symbol = hedge_sym
                     sig_p1.pair_hedge_side = "SELL"
                 candidates.append(sig_p1)
             elif dislocation_bps > 52.0 and reclaim_dn and s.regime == "QUIET_RANGE" and s.cvd_divergence < -0.15 and s.microprice_skew_bps < 0.2:
@@ -388,14 +411,14 @@ class HierarchicalBrain:
                     stop_bps=90.0,
                     btc_imp_bps=btc_impulse_bps,
                     regime_align=1.0,
-                    pair_group_id=f"EXH_{int(now)}_{s.symbol[:-4]}" if s.symbol != "BTCUSDT" else None,
+                    pair_group_id=f"EXH_{int(now)}_{s.symbol[:-4]}" if s.symbol != hedge_sym else None,
                     rationale=(
-                        f"Exhausted Rip +{dislocation_bps:.1f}bps + Auto-BTC Hedge | "
+                        f"Exhausted Rip +{dislocation_bps:.1f}bps + Auto-{hedge_sym[:-4]} Hedge | "
                         f"Spot selling div {s.cvd_divergence:+.2f}"
                     ),
                 )
-                if s.symbol != "BTCUSDT":
-                    sig_p1s.pair_hedge_symbol = "BTCUSDT"
+                if s.symbol != hedge_sym:
+                    sig_p1s.pair_hedge_symbol = hedge_sym
                     sig_p1s.pair_hedge_side = "BUY"
                 candidates.append(sig_p1s)
 
@@ -404,7 +427,10 @@ class HierarchicalBrain:
         # ------------------------------------------------------------------
         tradable = [
             s for s in slots
-            if s.regime != "TOXIC_ILLIQUID" and len(s.dollar_bars) >= 24 and s.symbol not in open_symbols
+            if s.regime != "TOXIC_ILLIQUID"
+            and len(s.dollar_bars) >= 24
+            and s.symbol not in open_symbols
+            and s.symbol not in high_min_lot_coins
         ]
         if len(tradable) >= 6:
             scored_rs: List[Tuple[float, MarketStateSlot]] = []
@@ -457,18 +483,21 @@ class HierarchicalBrain:
         # ------------------------------------------------------------------
         # POD 3: FUNDING_CARRY_TILT (100% Market-Neutral Carry Spread Pair!)
         # ------------------------------------------------------------------
-        # Never buy naked negative-funding falling knives alone! Always pair Most-Negative Funding (Long)
-        # against Most-Positive Crowded Funding (Short) so carry pays on BOTH sides with ~0% BTC crash beta!
+        # Never buy naked negative-funding falling knives or short positive-OFI runaway rockets!
+        # Require BOTH: (1) Non-adverse OFI on BOTH legs, and (2) Matched volatility beta band [0.55x..1.85x]!
         carry_ranked = sorted(tradable, key=lambda x: x.funding_apr_pct)
         if len(carry_ranked) >= 4:
             neg_carry = carry_ranked[0]    # Shorts paying longs (or lowest funding)
             pos_carry = carry_ranked[-1]   # Longs paying shorts (highest funding)
             net_carry_spread_apr = pos_carry.funding_apr_pct - neg_carry.funding_apr_pct
+            beta_ratio_carry = neg_carry.btc_beta / max(pos_carry.btc_beta, 0.25)
+            vol_band_ok = 0.55 <= beta_ratio_carry <= 1.85
+            ofi_exhausted_ok = (neg_carry.ofi_z >= -0.35) and (pos_carry.ofi_z <= 0.35)
             carry_cooldown_ok = (
                 now - self._last_signal_ts.get(("FUNDING_CARRY_TILT", neg_carry.symbol), 0.0) > 300.0
                 and now - self._last_signal_ts.get(("FUNDING_CARRY_TILT", pos_carry.symbol), 0.0) > 300.0
             )
-            if net_carry_spread_apr >= 12.0 and carry_cooldown_ok and neg_carry.ofi_z >= -0.35:
+            if net_carry_spread_apr >= 22.0 and carry_cooldown_ok and ofi_exhausted_ok and vol_band_ok:
                 pair_id = f"CARRY_{int(now)}_{neg_carry.symbol[:-4]}_{pos_carry.symbol[:-4]}"
                 edge = min(55.0, max(26.0, net_carry_spread_apr * 1.4))
                 sig_carry = self._score_candidate(

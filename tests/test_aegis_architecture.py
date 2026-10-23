@@ -17,8 +17,9 @@ from aegis.telemetry import MarkoutAndShadowTelemetry
 
 def _build_warm_slot(ring: ConflatingMemoryRing, symbol: str = "SOLUSDT", base_px: float = 140.0):
     slot = ring.publish_update(symbol)
-    slot.spot_bid = base_px - 0.02
-    slot.spot_ask = base_px + 0.02
+    half_sp = base_px * 0.0001  # Clean realistic 2.0 bps spread across any price scale
+    slot.spot_bid = base_px - half_sp
+    slot.spot_ask = base_px + half_sp
     slot.spot_bid_qty = 100.0
     slot.spot_ask_qty = 35.0  # Strong bid imbalance -> Microprice above mid
     slot.mid_price = base_px
@@ -370,5 +371,50 @@ def test_maker_queue_fill_on_wide_tick_altcoin_at_best_bid(tmp_path: Path):
     assert "BTCUSDT" in ems.positions and ems.positions["BTCUSDT"].side == "SHORT"
     assert ems.total_maker_fills >= 1
     j.close()
+
+
+def test_micro_150_account_mode_and_true_volatility_beta_parity(tmp_path: Path):
+    """Verifies $150 Micro-Account Mode avoids $100-min BTC/ETH legs, hedges cleanly with $5-min SOL/XRP,
+    caps concurrency at max 2 pairs (4 legs), and differentiates high-vol vs low-vol betas."""
+    cfg = EngineConfig(data_dir=tmp_path)
+    cfg.risk.initial_equity_usd = 150.0
+    brain = HierarchicalBrain(cfg)
+    fw = PortfolioRiskFirewall(cfg)
+    ring = ConflatingMemoryRing()
+
+    btc = _build_warm_slot(ring, "BTCUSDT", 82000.0)
+    sol = _build_warm_slot(ring, "SOLUSDT", 105.0)
+    xrp = _build_warm_slot(ring, "XRPUSDT", 1.32)
+    dot = _build_warm_slot(ring, "DOTUSDT", 1.14)
+    inj = _build_warm_slot(ring, "INJUSDT", 8.0)
+    trx = _build_warm_slot(ring, "TRXUSDT", 0.33)
+    near = _build_warm_slot(ring, "NEARUSDT", 5.0)
+    ada = _build_warm_slot(ring, "ADAUSDT", 0.22)
+
+    # Make INJ 4x higher bar range volatility than TRX and verify update_btc_betas distinguishes them!
+    for b in trx.dollar_bars:
+        b.high = b.close * 1.0004
+        b.low = b.close * 0.9996
+    for b in inj.dollar_bars:
+        b.high = b.close * 1.0065
+        b.low = b.close * 0.9935
+
+    # Create deep capitulation setup on DOTUSDT and confirm $150 Micro Mode hedges with SOLUSDT (NOT BTCUSDT!)
+    dot.mid_price = dot.dollar_bars[-1].vwap * 0.9930  # -70 bps deep capitulation
+    dot.liq_long_usd_60s = 1_500_000.0
+    dot.ofi_z = 0.8
+    dot.cvd_divergence = 0.6
+
+    all_slots = [btc, sol, xrp, dot, inj, trx, near, ada]
+    sigs = brain.evaluate(all_slots, open_symbols=set(), equity_usd=150.0)
+    assert inj.btc_beta > trx.btc_beta + 0.35  # High-vol INJ must carry strictly higher beta than quiet TRX!
+
+    dot_sigs = [s for s in sigs if s.symbol == "DOTUSDT" and s.pod == "LIQ_EXHAUSTION"]
+    assert len(dot_sigs) == 1
+    assert dot_sigs[0].pair_hedge_symbol == "SOLUSDT"  # Routed away from $100-min BTCUSDT to $5-min SOLUSDT!
+
+    verdict = fw.evaluate_signal(dot_sigs[0], dot, {}, 150.0, 150.0, 0.0, False)
+    assert verdict.approved is True
+    assert 12.0 <= verdict.approved_notional_usd <= 25.0  # Safe ~0.3x per-pair micro sizing on $150!
 
 

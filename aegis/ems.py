@@ -310,7 +310,13 @@ class SmartExecutionEngine:
                     liq = "TAKER" if hit_pair_stop else "MAKER"
                     self._peak_pnl_bps.pop(pos.pair_group_id, None)
                     for leg in legs:
-                        self._close_position(leg, exit_price=leg.mark_price, liquidity=liq, exit_reason=reason)
+                        l_slot = self.ring.slots.get(leg.symbol) if self.ring else None
+                        if l_slot and l_slot.spot_bid > 0 and l_slot.spot_ask > 0:
+                            # 100% Realistic Orderbook Exit Pricing: pay real live Bid/Ask touch!
+                            real_exit_px = l_slot.spot_bid if leg.side == "LONG" else l_slot.spot_ask
+                        else:
+                            real_exit_px = leg.mark_price
+                        self._close_position(leg, exit_price=real_exit_px, liquidity=liq, exit_reason=reason)
                 return
 
         # Case B: Single Directional Leg (Pod 1 / Pod 3) with Trailing Profit Lock
@@ -396,9 +402,9 @@ class SmartExecutionEngine:
                 h_px = h_slot.spot_bid if order.pair_hedge_side == "BUY" else h_slot.spot_ask
                 if h_px <= 0:
                     h_px = h_slot.mid_price
-                # Beta-weight the hedge notional so Net BTC Beta cancels near 0.0%!
-                beta_ratio = max(0.5, min(1.6, order.btc_beta / max(h_slot.btc_beta, 0.35)))
-                hedge_notional = order.notional_usd * beta_ratio
+                # True Inverse-Volatility / Beta-Weighted Hedge Sizing so Leg A & Leg B volatility cancel cleanly!
+                beta_ratio = max(0.35, min(2.20, order.btc_beta / max(h_slot.btc_beta, 0.30)))
+                hedge_notional = max(12.0, order.notional_usd * beta_ratio)
                 self._open_confirmed_leg(
                     symbol=order.pair_hedge_symbol,
                     side=order.pair_hedge_side,

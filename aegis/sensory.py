@@ -138,39 +138,58 @@ class SensoryCortex:
     async def _bootstrap_historical_bars(self) -> None:
         if not self.binance:
             return
-        sem = asyncio.Semaphore(8)
+        sem = asyncio.Semaphore(6)
 
         async def _load_one(sym: str) -> None:
             async with sem:
+                klines: List[Any] = []
                 try:
                     klines = await self.binance.fetch_klines(sym, interval="5m", limit=96)
-                    slot = self.ring.get_or_create(sym)
-                    for k in klines:
-                        ts_ms = int(k[0])
-                        o, h, l, c, v = float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])
-                        qv = float(k[7])
-                        taker_buy_qv = float(k[10])
-                        sell_qv = max(0.0, qv - taker_buy_qv)
-                        imb = (taker_buy_qv - sell_qv) / max(qv, 1e-6)
-                        slot.dollar_bars.append(
-                            DollarBar(
-                                symbol=sym,
-                                ts_ns=ts_ms * 1_000_000,
-                                open=o,
-                                high=h,
-                                low=l,
-                                close=c,
-                                volume_base=v,
-                                dollar_volume=qv,
-                                buy_dollar_volume=taker_buy_qv,
-                                sell_dollar_volume=sell_qv,
-                                imbalance_ratio=imb,
-                                vwap=qv / max(v, 1e-9),
-                            )
-                        )
-                        slot.mid_history.append((ts_ms / 1000.0, c))
                 except Exception:
-                    pass
+                    klines = []
+
+                # Automatic Bybit V5 fallback if cloud shared IP hits transient Binance Vision rate limit
+                if len(klines) < 30 and self.session is not None:
+                    try:
+                        url = f"https://api.bybit.com/v5/market/kline?category=linear&symbol={sym}&interval=5&limit=96"
+                        async with self.session.get(url) as resp:
+                            if resp.status == 200:
+                                payload = await resp.json()
+                                rows = list(reversed(payload.get("result", {}).get("list", [])))
+                                klines = [
+                                    [int(r[0]), r[1], r[2], r[3], r[4], r[5], 0, r[6], 0, 0, float(r[6]) * 0.5]
+                                    for r in rows
+                                ]
+                    except Exception:
+                        pass
+
+                if not klines:
+                    return
+                slot = self.ring.get_or_create(sym)
+                for k in klines:
+                    ts_ms = int(k[0])
+                    o, h, l, c, v = float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])
+                    qv = float(k[7])
+                    taker_buy_qv = float(k[10])
+                    sell_qv = max(0.0, qv - taker_buy_qv)
+                    imb = (taker_buy_qv - sell_qv) / max(qv, 1e-6)
+                    slot.dollar_bars.append(
+                        DollarBar(
+                            symbol=sym,
+                            ts_ns=ts_ms * 1_000_000,
+                            open=o,
+                            high=h,
+                            low=l,
+                            close=c,
+                            volume_base=v,
+                            dollar_volume=qv,
+                            buy_dollar_volume=taker_buy_qv,
+                            sell_dollar_volume=sell_qv,
+                            imbalance_ratio=imb,
+                            vwap=qv / max(v, 1e-9),
+                        )
+                    )
+                    slot.mid_history.append((ts_ms / 1000.0, c))
 
         await asyncio.gather(*[_load_one(s) for s in self.universe])
 
