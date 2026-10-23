@@ -450,35 +450,41 @@ class HierarchicalBrain:
             laggard_score, laggard = scored_rs[-1]
             spread_z = leader_score - laggard_score
 
+            beta_ratio_p2 = leader.btc_beta / max(laggard.btc_beta, 0.25)
+            vol_band_p2_ok = 0.55 <= beta_ratio_p2 <= 1.85
             pair_key_ok = (
                 now - self._last_signal_ts.get(("CROSS_SECTIONAL_PAIRS", leader.symbol), 0.0) > 180.0
                 and now - self._last_signal_ts.get(("CROSS_SECTIONAL_PAIRS", laggard.symbol), 0.0) > 180.0
             )
-            if spread_z >= 1.35 and pair_key_ok:
+            if spread_z >= 1.35 and pair_key_ok and vol_band_p2_ok:
                 pair_id = f"PAIR_{int(now)}_{leader.symbol[:-4]}_{laggard.symbol[:-4]}"
                 edge = min(42.0, max(24.0, spread_z * 16.0))
                 # Regime-Conditioned Polarity: Follow momentum spread in IMPULSE_TREND, fade stretched spread in QUIET_RANGE
                 is_momentum = self.global_regime == "IMPULSE_TREND"
                 leader_side = "BUY" if is_momentum else "SELL"
                 laggard_side = "SELL" if is_momentum else "BUY"
+                # Always submit HIGHER-BETA leg as Primary so Hedge Notional >= Primary Notional >= $12 floor (0.00% Net Beta!)
+                if leader.btc_beta >= laggard.btc_beta:
+                    prim_slot, prim_side, hdg_slot, hdg_side = leader, leader_side, laggard, laggard_side
+                else:
+                    prim_slot, prim_side, hdg_slot, hdg_side = laggard, laggard_side, leader, leader_side
                 mode_label = "Momentum Spread" if is_momentum else "Mean-Rev Convergence"
-                # Submit ONLY Primary Maker Leg first -> Hedge Leg executes atomically the split-second Primary fills!
                 sig_pair = self._score_candidate(
                     pod="CROSS_SECTIONAL_PAIRS",
-                    slot=leader,
-                    side=leader_side,
+                    slot=prim_slot,
+                    side=prim_side,
                     strength=min(2.8, spread_z),
                     edge_bps=edge,
                     stop_bps=32.0,
                     btc_imp_bps=btc_impulse_bps,
                     regime_align=1.0,
                     pair_group_id=pair_id,
-                    rationale=f"Atomic {mode_label}: {leader_side} {leader.symbol} + Auto-Hedge {laggard_side} {laggard.symbol}",
+                    rationale=f"Atomic {mode_label}: {prim_side} {prim_slot.symbol} + Auto-Hedge {hdg_side} {hdg_slot.symbol}",
                 )
-                sig_pair.pair_hedge_symbol = laggard.symbol
-                sig_pair.pair_hedge_side = laggard_side
+                sig_pair.pair_hedge_symbol = hdg_slot.symbol
+                sig_pair.pair_hedge_side = hdg_side
                 candidates.append(sig_pair)
-                self._last_signal_ts[("CROSS_SECTIONAL_PAIRS", laggard.symbol)] = now
+                self._last_signal_ts[("CROSS_SECTIONAL_PAIRS", hdg_slot.symbol)] = now
 
         # ------------------------------------------------------------------
         # POD 3: FUNDING_CARRY_TILT (100% Market-Neutral Carry Spread Pair!)

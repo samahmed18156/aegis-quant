@@ -53,7 +53,7 @@ git remote add origin $RepoUrl
 git add -A
 $status = git status --porcelain
 if ($status) {
-    git commit -m "Deploy AEGIS-QUANT v2.7 Sniper Alpha + True Beta Parity + $150 Micro Preset"
+    git commit -m "Deploy AEGIS-QUANT v2.8 Exact Micro-Account Beta Neutrality"
 }
 
 Write-Host "[PUSHING] Uploading clean codebase to GitHub ($RepoUrl)..." -ForegroundColor Green
