@@ -40,6 +40,7 @@ class OutOfBandSentinel:
 
         hb_age_sec = 0.0
         engine_alive = True
+        has_open_risk = False
         equity = self.config.risk.initial_equity_usd
         hwm_24h = equity
         dd_pct = 0.0
@@ -48,7 +49,8 @@ class OutOfBandSentinel:
             try:
                 hb = json.loads(hb_path.read_text(encoding="utf-8"))
                 hb_age_sec = max(0.0, now - float(hb.get("ts", now)))
-                engine_alive = hb_age_sec <= 8.0
+                engine_alive = hb_age_sec <= 30.0
+                has_open_risk = (int(hb.get("open_positions", 0)) + int(hb.get("resting_orders", 0))) > 0
                 equity = float(hb.get("equity_usd", equity))
                 hwm_24h = float(hb.get("high_water_24h", equity))
                 dd_pct = max(0.0, (hwm_24h - equity) / max(hwm_24h, 1.0))
@@ -65,9 +67,9 @@ class OutOfBandSentinel:
             await self._trigger_emergency_killswitch(session, trip_reason)
 
         # Hard invariant check #2: Dead / Frozen Main Engine Process with Open Risk
-        if not tripped and hb_path.exists() and not engine_alive:
+        if not tripped and hb_path.exists() and not engine_alive and has_open_risk:
             tripped = True
-            trip_reason = f"MAIN_ENGINE_HEARTBEAT_LOST ({hb_age_sec:.1f}s > 8.0s)"
+            trip_reason = f"MAIN_ENGINE_HEARTBEAT_LOST ({hb_age_sec:.1f}s > 30.0s)"
             await self._trigger_emergency_killswitch(session, trip_reason)
 
         # Refresh Bybit V5 Native Disconnect-Cancel-All (DCP) Dead-Man's Switch if key configured
@@ -110,6 +112,7 @@ class OutOfBandSentinel:
         try:
             async with session.post(
                 f"http://127.0.0.1:{self.config.port}/api/sentinel/flatten",
+                headers={"X-Aegis-Pin": self.config.admin_pin},
                 json={"reason": reason},
             ):
                 pass

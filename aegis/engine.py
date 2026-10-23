@@ -21,7 +21,7 @@ from aegis.risk import PortfolioRiskFirewall
 from aegis.sensory import SensoryCortex
 from aegis.telemetry import MarkoutAndShadowTelemetry
 
-VERSION_TAG = "2.5"
+VERSION_TAG = "2.6"
 
 
 class AegisQuantEngine:
@@ -181,17 +181,7 @@ class AegisQuantEngine:
             asyncio.create_task(self._telemetry_and_broadcast_loop()),
         ]
 
-        # 3. Launch independent Out-of-Band Sentinel OS daemon (Pillar 6)
-        sentinel_script = BASE_DIR / "run_sentinel.py"
-        if sentinel_script.exists():
-            self._sentinel_proc = subprocess.Popen(
-                [sys.executable, str(sentinel_script)],
-                cwd=str(BASE_DIR),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-
-        # 4. Warm Walk-Forward Backtest non-blockingly in background
+        # 3. Warm Walk-Forward Backtest non-blockingly first so fractional vCPU startup never stalls Sentinel
         try:
             self.cached_backtest = await self.backtester.run_comparison(
                 initial_capital=self.config.risk.initial_equity_usd,
@@ -201,6 +191,30 @@ class AegisQuantEngine:
             )
         except Exception:
             pass
+
+        # 4. Refresh heartbeat timestamp & launch independent Out-of-Band Sentinel OS daemon (Pillar 6)
+        self.config.killswitch_path.unlink(missing_ok=True)
+        self.config.heartbeat_path.write_text(
+            json.dumps(
+                {
+                    "ts": time.time(),
+                    "equity_usd": round(self.current_equity_usd, 2),
+                    "high_water_24h": round(self.high_water_24h, 2),
+                    "open_positions": len(self.ems.positions),
+                    "resting_orders": len(self.ems.active_orders),
+                    "mode": self.config.mode.value,
+                }
+            ),
+            encoding="utf-8",
+        )
+        sentinel_script = BASE_DIR / "run_sentinel.py"
+        if sentinel_script.exists():
+            self._sentinel_proc = subprocess.Popen(
+                [sys.executable, str(sentinel_script)],
+                cwd=str(BASE_DIR),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
 
     async def shutdown(self) -> None:
         self.stop_event.set()
@@ -353,7 +367,7 @@ class AegisQuantEngine:
                     "symbol": s.symbol,
                     "price": round(s.mid_price, 6),
                     "microprice": round(s.microprice, 6),
-                    "spread_bps": round(s.spread_bps, 2),
+                    "spread_bps": round(s.spread_bps, 4),
                     "mp_skew_bps": round(s.microprice_skew_bps, 2),
                     "ofi_z": round(s.ofi_z, 2),
                     "cvd_div": round(s.cvd_divergence, 2),
@@ -556,7 +570,7 @@ def create_web_app(engine: AegisQuantEngine) -> web.Application:
                 "symbol": sym,
                 "mid_price": slot.mid_price,
                 "microprice": slot.microprice,
-                "spread_bps": round(slot.spread_bps, 2),
+                "spread_bps": round(slot.spread_bps, 4),
                 "regime": slot.regime,
                 "bids_l5": slot.bids_l5 or [[slot.spot_bid, slot.spot_bid_qty]],
                 "asks_l5": slot.asks_l5 or [[slot.spot_ask, slot.spot_ask_qty]],

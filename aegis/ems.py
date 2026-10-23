@@ -248,11 +248,16 @@ class SmartExecutionEngine:
                 continue
 
             if self.config.mode == ExecutionMode.PAPER_LIVE or order.shadow:
-                price_touched = (order.side == "BUY" and slot.spot_ask <= order.limit_price * 1.00012) or (
-                    order.side == "SELL" and slot.spot_bid >= order.limit_price * 0.99988
+                crossed_through = (
+                    (order.side == "BUY" and slot.spot_ask <= order.limit_price)
+                    or (order.side == "SELL" and slot.spot_bid >= order.limit_price)
+                )
+                at_touch = (
+                    (order.side == "BUY" and slot.spot_bid <= order.limit_price * 1.00005)
+                    or (order.side == "SELL" and slot.spot_ask >= order.limit_price * 0.99995)
                 )
                 order.queue_ahead_qty = max(0.0, order.queue_ahead_qty - curr_top_qty * 0.14)
-                if price_touched and order.queue_ahead_qty <= 0.0 and (now - order.created_ts) >= 0.4:
+                if crossed_through or (at_touch and order.queue_ahead_qty <= 0.0 and (now - order.created_ts) >= 0.8):
                     self._execute_confirmed_fill(order, fill_price=order.limit_price, liquidity="MAKER")
                     continue
 

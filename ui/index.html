@@ -431,7 +431,7 @@
     <div class="brand">
       <div class="brand-mark">AQ</div>
       <div>
-        <div class="brand-title">AEGIS-QUANT <span class="muted mono" style="font-size:12px;">v2.5</span></div>
+        <div class="brand-title">AEGIS-QUANT <span class="muted mono" style="font-size:12px;">v2.6</span></div>
         <div class="brand-sub">24/7 Cloud Live Site • Native Singapore/Tokyo Mesh • PIN-Protected Controls</div>
       </div>
     </div>
@@ -992,7 +992,9 @@ https://YOUR-SITE-NAME.onrender.com/api/health
     function renderL2Book() {
       if (!symbolDetail) return;
       document.getElementById("chartSymTitle").textContent = symbolDetail.symbol;
-      document.getElementById("symSpreadBadge").textContent = `Spread: ${symbolDetail.spread_bps.toFixed(2)} bps`;
+      const spVal = Number(symbolDetail.spread_bps || 0);
+      document.getElementById("symSpreadBadge").textContent =
+        `Spread: ${spVal < 0.05 ? spVal.toFixed(4) : spVal.toFixed(2)} bps`;
       document.getElementById("l2MidText").textContent = `Mid: $${fmtPx(symbolDetail.mid_price)}`;
       document.getElementById("l2MicroText").textContent = `Microprice: $${fmtPx(symbolDetail.microprice)}`;
 
@@ -1267,7 +1269,7 @@ https://YOUR-SITE-NAME.onrender.com/api/health
         return `<tr class="clickable-row ${u.symbol === selectedSymbol ? "selected-row" : ""}" onclick="selectSymbol('${u.symbol}')">
           <td><strong>${u.symbol}</strong></td>
           <td>$${fmtPx(u.price)}</td>
-          <td>${u.spread_bps.toFixed(2)}</td>
+          <td>${u.spread_bps < 0.05 ? u.spread_bps.toFixed(4) : u.spread_bps.toFixed(2)}</td>
           <td class="${u.mp_skew_bps >= 0 ? "pos" : "neg"}">${u.mp_skew_bps >= 0 ? "+" : ""}${u.mp_skew_bps.toFixed(2)}</td>
           <td class="${u.ofi_z >= 0 ? "pos" : "neg"}">${u.ofi_z >= 0 ? "+" : ""}${u.ofi_z.toFixed(2)}</td>
           <td class="${u.cvd_div >= 0 ? "pos" : "neg"}">${u.cvd_div >= 0 ? "+" : ""}${u.cvd_div.toFixed(2)}</td>

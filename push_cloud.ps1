@@ -53,7 +53,7 @@ git remote add origin $RepoUrl
 git add -A
 $status = git status --porcelain
 if ($status) {
-    git commit -m "Deploy AEGIS-QUANT v2.5 24/7 Cloud Live Edition"
+    git commit -m "Deploy AEGIS-QUANT v2.6 Live CLOB Queue Fill Fix"
 }
 
 Write-Host "[PUSHING] Uploading clean codebase to GitHub ($RepoUrl)..." -ForegroundColor Green

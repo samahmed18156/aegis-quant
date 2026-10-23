@@ -324,3 +324,51 @@ def test_cloud_v25_pin_guard_health_and_checkpoint_roundtrip(tmp_path: Path, mon
     asyncio.run(_exercise_http())
 
 
+def test_maker_queue_fill_on_wide_tick_altcoin_at_best_bid(tmp_path: Path):
+    """Regression test for live Render bug: TRXUSDT ($0.3303 bid / $0.3304 ask = 3.03 bps spread)
+    must fill passively as MAKER once queue_ahead_qty drains to 0 at Best Bid without needing a crash."""
+    cfg = EngineConfig(data_dir=tmp_path)
+    ring = ConflatingMemoryRing()
+    trx = _build_warm_slot(ring, "TRXUSDT", 0.33035)
+    trx.spot_bid = 0.3303
+    trx.spot_ask = 0.3304  # 3.03 bps tick spread (> 1.2 bps!)
+    trx.spot_bid_qty = 50_000.0
+    trx.spot_ask_qty = 18_000.0
+    trx.spread_bps = ((trx.spot_ask - trx.spot_bid) / trx.mid_price) * 10_000.0
+    trx.microprice_skew_bps = 0.8
+    btc = _build_warm_slot(ring, "BTCUSDT", 81675.0)
+
+    j = EventJournal(tmp_path / "journal", tmp_path / "trx.db")
+    ems = SmartExecutionEngine(cfg, j, ring=ring)
+    fw = PortfolioRiskFirewall(cfg)
+
+    sig = AlphaSignal(
+        signal_id="s_trx",
+        ts_ns=time.time_ns(),
+        pod="FUNDING_CARRY_TILT",
+        symbol="TRXUSDT",
+        side="BUY",
+        pair_group_id="CARRY_TRX_BTC",
+        regime="QUIET_RANGE",
+        expected_edge_bps=34.0,
+        stop_distance_bps=85.0,
+        target_distance_bps=35.0,
+        meta_prob=0.85,
+        kelly_fraction=0.10,
+        pair_hedge_symbol="BTCUSDT",
+        pair_hedge_side="SELL",
+    )
+    verdict = fw.evaluate_signal(sig, trx, ems.positions, 10_000.0, 10_000.0, 0.0, False)
+    order = asyncio.run(ems.submit_approved_signal(sig, verdict, trx, btc_mid=81675.0))
+    assert order is not None
+    order.created_ts -= 1.2  # Simulate resting >= 0.8s while queue drains
+
+    for _ in range(5):
+        ems.on_market_tick(trx, btc_mid=81675.0)
+
+    assert "TRXUSDT" in ems.positions and ems.positions["TRXUSDT"].side == "LONG"
+    assert "BTCUSDT" in ems.positions and ems.positions["BTCUSDT"].side == "SHORT"
+    assert ems.total_maker_fills >= 1
+    j.close()
+
+
