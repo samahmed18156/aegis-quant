@@ -1,0 +1,24 @@
+services:
+  aegis-engine:
+    build: .
+    container_name: aegis_quant_engine
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+
+  aegis-sentinel:
+    build: .
+    container_name: aegis_quant_sentinel
+    command: ["python3", "run_sentinel.py"]
+    restart: always
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      - aegis-engine

@@ -1,0 +1,34 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "1. Setup .venv & Install Requirements (Mac/Linux)",
+      "type": "shell",
+      "command": "python3 -m venv .venv && ./.venv/bin/pip install --upgrade pip && ./.venv/bin/pip install -r requirements.txt && ([ -f .env ] || cp .env.example .env)",
+      "problemMatcher": []
+    },
+    {
+      "label": "1. Setup .venv & Install Requirements (Windows)",
+      "type": "shell",
+      "command": "python -m venv .venv ; .\\.venv\\Scripts\\pip install --upgrade pip ; .\\.venv\\Scripts\\pip install -r requirements.txt ; if (!(Test-Path .env)) { Copy-Item .env.example .env }",
+      "options": {
+        "shell": {
+          "executable": "powershell.exe"
+        }
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "2. Run Walk-Forward Backtest",
+      "type": "shell",
+      "command": "${command:python.interpreterPath} run_backtest.py",
+      "problemMatcher": []
+    },
+    {
+      "label": "3. Start Live Cockpit Server (Port 8080)",
+      "type": "shell",
+      "command": "${command:python.interpreterPath} run_cockpit.py",
+      "problemMatcher": []
+    }
+  ]
+}

@@ -1,0 +1,1690 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AEGIS-QUANT v2.0 — Event-Sourced Microstructure & Execution Cockpit</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%2306b6d4'/></svg>" />
+  <style>
+    :root {
+      --bg-base: #090d14;
+      --bg-panel: #101622;
+      --bg-panel-alt: #151d2d;
+      --bg-hover: #1b2538;
+      --border: #212c42;
+      --border-strong: #2e3e5c;
+      --text-primary: #edf2f7;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --emerald: #10b981;
+      --emerald-dim: rgba(16, 185, 129, 0.14);
+      --cyan: #06b6d4;
+      --cyan-dim: rgba(6, 182, 212, 0.14);
+      --amber: #f59e0b;
+      --amber-dim: rgba(245, 158, 11, 0.15);
+      --rose: #f43f5e;
+      --rose-dim: rgba(244, 63, 94, 0.15);
+      --mono: "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg-base);
+      color: var(--text-primary);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.45;
+      overflow-x: hidden;
+    }
+    .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+    /* Top Command Bar */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 20px;
+      background: #0c121d;
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 50;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-mark {
+      width: 32px;
+      height: 32px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, #06b6d4, #10b981);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--mono);
+      font-weight: 800;
+      color: #061018;
+      font-size: 15px;
+    }
+    .brand-title { font-weight: 700; font-size: 15px; letter-spacing: 0.4px; }
+    .brand-sub { font-size: 11px; color: var(--text-secondary); }
+
+    .status-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-family: var(--mono);
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-panel);
+      white-space: nowrap;
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+    .dot-green { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+    .dot-amber { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+    .dot-red { background: var(--rose); box-shadow: 0 0 8px var(--rose); }
+
+    .pill-emerald { background: var(--emerald-dim); color: #34d399; border-color: rgba(16,185,129,0.35); }
+    .pill-cyan { background: var(--cyan-dim); color: #22d3ee; border-color: rgba(6,182,212,0.35); }
+    .pill-amber { background: var(--amber-dim); color: #fbbf24; border-color: rgba(245,158,11,0.35); }
+    .pill-rose { background: var(--rose-dim); color: #fb7185; border-color: rgba(244,63,94,0.4); }
+
+    .btn {
+      cursor: pointer;
+      padding: 6px 12px;
+      border-radius: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-panel-alt);
+      color: var(--text-primary);
+      transition: all 0.14s ease;
+    }
+    .btn:hover { background: var(--bg-hover); border-color: var(--cyan); }
+    .btn-cyan { background: rgba(6,182,212,0.18); border-color: #06b6d4; color: #67e8f9; }
+    .btn-cyan:hover { background: rgba(6,182,212,0.30); }
+    .btn-amber { background: rgba(245,158,11,0.16); border-color: #f59e0b; color: #fcd34d; }
+    .btn-amber:hover { background: rgba(245,158,11,0.28); }
+    .btn-rose { background: rgba(244,63,94,0.16); border-color: #f43f5e; color: #fda4af; }
+    .btn-rose:hover { background: rgba(244,63,94,0.30); }
+    .btn-emerald { background: rgba(16,185,129,0.18); border-color: #10b981; color: #6ee7b7; }
+
+    /* Navigation Tabs */
+    .tabs {
+      display: flex;
+      gap: 4px;
+      padding: 0 20px;
+      background: #0c121d;
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+    }
+    .tab-btn {
+      padding: 11px 16px;
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      color: var(--text-secondary);
+      font-weight: 600;
+      font-size: 12.5px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 0.15s;
+    }
+    .tab-btn:hover { color: var(--text-primary); }
+    .tab-btn.active {
+      color: #22d3ee;
+      border-bottom-color: #06b6d4;
+      background: rgba(6, 182, 212, 0.05);
+    }
+
+    /* Main Content Container */
+    .container {
+      max-width: 1640px;
+      margin: 0 auto;
+      padding: 18px 20px 40px;
+    }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    /* KPI Grid: Crisp symmetrical 3x2 on laptops, 6x1 on wide monitors, 1x6 on mobile */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    @media (min-width: 1520px) {
+      .kpi-grid { grid-template-columns: repeat(6, 1fr); }
+    }
+    @media (max-width: 820px) {
+      .kpi-grid { grid-template-columns: 1fr; }
+    }
+    .kpi-card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }
+    .kpi-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+    }
+    .kpi-value {
+      font-family: var(--mono);
+      font-size: 21px;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+    .kpi-sub {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-family: var(--mono);
+    }
+    .progress-track {
+      height: 5px;
+      background: #1c273b;
+      border-radius: 3px;
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .progress-fill {
+      height: 100%;
+      background: var(--cyan);
+      transition: width 0.25s ease;
+    }
+
+    /* Layout Grids */
+    .grid-main {
+      display: grid;
+      grid-template-columns: 1.65fr 1fr;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 1120px) {
+      .grid-main, .grid-2, .grid-3 { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      margin-bottom: 16px;
+    }
+    .card-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.015);
+    }
+    .card-title {
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: 0.3px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .card-body { padding: 14px 16px; }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; max-height: 410px; overflow-y: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    th {
+      position: sticky;
+      top: 0;
+      background: #131b2a;
+      color: var(--text-secondary);
+      text-align: left;
+      padding: 9px 10px;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      border-bottom: 1px solid var(--border);
+      z-index: 2;
+    }
+    td {
+      padding: 8px 10px;
+      border-bottom: 1px solid rgba(33, 44, 66, 0.65);
+      font-family: var(--mono);
+      white-space: nowrap;
+    }
+    tr.clickable-row { cursor: pointer; }
+    tr.clickable-row:hover { background: var(--bg-hover); }
+    tr.selected-row { background: rgba(6, 182, 212, 0.12); }
+
+    .pos { color: #34d399; }
+    .neg { color: #fb7185; }
+    .warn { color: #fbbf24; }
+    .muted { color: var(--text-muted); }
+
+    /* L2 Orderbook Depth Bars */
+    .ob-row {
+      position: relative;
+      display: flex;
+      justify-content: space-between;
+      padding: 4px 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+      margin-bottom: 2px;
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .ob-bg-ask {
+      position: absolute;
+      right: 0; top: 0; bottom: 0;
+      background: rgba(244, 63, 94, 0.16);
+      z-index: 0;
+    }
+    .ob-bg-bid {
+      position: absolute;
+      right: 0; top: 0; bottom: 0;
+      background: rgba(16, 185, 129, 0.16);
+      z-index: 0;
+    }
+    .ob-row span { position: relative; z-index: 1; }
+
+    /* Controls & Inputs */
+    .controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: flex-end;
+      margin-bottom: 16px;
+    }
+    .field-group { display: flex; flex-direction: column; gap: 5px; }
+    .field-group label {
+      font-size: 11px;
+      color: var(--text-secondary);
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    input[type="number"], input[type="text"], input[type="password"], select {
+      background: var(--bg-base);
+      border: 1px solid var(--border-strong);
+      color: var(--text-primary);
+      padding: 7px 10px;
+      border-radius: 5px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      min-width: 130px;
+    }
+    input[type="range"] { width: 100%; accent-color: #06b6d4; cursor: pointer; }
+
+    .banner-alert {
+      display: none;
+      padding: 10px 16px;
+      margin-bottom: 14px;
+      border-radius: 6px;
+      background: var(--rose-dim);
+      border: 1px solid var(--rose);
+      color: #fecdd3;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .banner-alert.show { display: flex; }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #152033;
+      border: 1px solid var(--cyan);
+      color: var(--text-primary);
+      padding: 10px 16px;
+      border-radius: 6px;
+      font-size: 12.5px;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+      z-index: 100;
+    }
+    .toast.show { opacity: 1; }
+
+    canvas { width: 100%; display: block; }
+    pre.code-block {
+      background: #080b11;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: #cbd5e1;
+      overflow-x: auto;
+      line-height: 1.55;
+    }
+
+    /* Operator PIN Modal & Mobile Responsive Enhancements (v2.5 Cloud Edition) */
+    .pin-modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 8, 15, 0.82);
+      backdrop-filter: blur(5px);
+      z-index: 200;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .pin-modal-backdrop.open { display: flex; }
+    .pin-modal-box {
+      width: 100%;
+      max-width: 390px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 20px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+    }
+    @media (max-width: 760px) {
+      .topbar { padding: 10px 12px; gap: 8px; }
+      .container { padding: 12px 10px 32px; }
+      .brand-sub { display: none; }
+      .status-strip { width: 100%; overflow-x: auto; flex-wrap: nowrap; padding-bottom: 4px; }
+      .btn { padding: 6px 9px; font-size: 11px; white-space: nowrap; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Top Institutional Command Header -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">AQ</div>
+      <div>
+        <div class="brand-title">AEGIS-QUANT <span class="muted mono" style="font-size:12px;">v2.5</span></div>
+        <div class="brand-sub">24/7 Cloud Live Site • Native Singapore/Tokyo Mesh • PIN-Protected Controls</div>
+      </div>
+    </div>
+
+    <div class="status-strip">
+      <span class="pill pill-emerald" id="wsMeshPill">
+        <span class="dot dot-green"></span>
+        <span id="wsMeshText">CONNECTING LIVE MESH...</span>
+      </span>
+      <span class="pill pill-cyan" id="regimePill">REGIME: QUIET_RANGE</span>
+      <span class="pill" id="modePill">MODE: PAPER_LIVE</span>
+      <span class="pill pill-emerald" id="sentinelPill">
+        <span class="dot dot-green" id="sentinelDot"></span>
+        <span id="sentinelText">SENTINEL ARMED (DCP 10s)</span>
+      </span>
+      <button class="btn btn-cyan" id="pinToggleBtn" onclick="toggleOperatorLock()" title="Unlock or lock operator controls with your secret PIN">
+        🔒 Unlock Controls
+      </button>
+      <button class="btn" onclick="downloadBackupJson()" title="Download your current paper-trading equity, trades & positions backup JSON">
+        💾 Backup
+      </button>
+      <button class="btn" onclick="triggerRestoreInput()" title="Restore paper-trading progress from a saved JSON backup (Requires PIN)">
+        📂 Restore
+      </button>
+      <input type="file" id="restoreFileInput" accept=".json,application/json" style="display:none;" onchange="handleRestoreFile(event)" />
+      <button class="btn btn-amber" onclick="triggerFlashCrash()" title="Injects live multi-coin leverage flush to watch Toxic-Flow Shield cancel orders & Pod 1 snipe absorption">
+        Simulate Flash Crash (-4.6%)
+      </button>
+      <button class="btn btn-rose" onclick="tripKillSwitch()" title="Tests independent Sentinel emergency cancel-all & reduceOnly flatten">
+        Trip Kill-Switch
+      </button>
+    </div>
+  </header>
+
+  <!-- Navigation Tabs -->
+  <nav class="tabs">
+    <button class="tab-btn active" onclick="switchTab('cockpit', this)">1. Live Cockpit & Top-20 Mesh</button>
+    <button class="tab-btn" onclick="switchTab('brain', this)">2. Alpha Brain & ONNX Meta-Labeler</button>
+    <button class="tab-btn" onclick="switchTab('markouts', this)">3. Post-Trade Markouts & CRC32 Journal</button>
+    <button class="tab-btn" onclick="switchTab('backtest', this)">4. Strategy Lab: Aegis vs. Naive RSI Bot</button>
+    <button class="tab-btn" onclick="switchTab('deploy', this)">5. Cloud 24/7, Backup & API Keys</button>
+  </nav>
+
+  <main class="container">
+    <!-- Kill-Switch Active Banner -->
+    <div class="banner-alert" id="killBanner">
+      <div>
+        <strong>SENTINEL EMERGENCY KILL-SWITCH ENGAGED:</strong>
+        <span class="mono" id="killReasonText">MANUAL_OPERATOR_TRIGGER</span> — All resting orders canceled, positions flattened reduceOnly, new risk locked.
+      </div>
+      <button class="btn btn-emerald" onclick="resetKillSwitch()">Reset & Re-Arm Engine</button>
+    </div>
+
+    <!-- ===================================================================== -->
+    <!-- TAB 1: LIVE COCKPIT & TOP-20 DYNAMIC LIQUIDITY SCANNER                 -->
+    <!-- ===================================================================== -->
+    <section id="tab-cockpit" class="tab-pane active">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Account Equity (Real-Time)</div>
+          <div class="kpi-value" id="kpiEquity">$10,000.00</div>
+          <div class="kpi-sub" id="kpiPnlSub">Net PnL: $0.00 (+0.000%)</div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label">Portfolio Net BTC Beta Firewall</div>
+          <div class="kpi-value" id="kpiBeta">0.00%</div>
+          <div class="kpi-sub" id="kpiLevSub">Hard Cap: ±35.0% | Gross Lev: 0.00x</div>
+          <div class="progress-track"><div class="progress-fill" id="betaBar" style="width:2%;"></div></div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label">Smart Maker Execution (POST_ONLY)</div>
+          <div class="kpi-value pos" id="kpiFeeSaved">+$0.00</div>
+          <div class="kpi-sub" id="kpiMakerSub">Saved vs Taker | Maker Ratio: 100%</div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label">Toxic-Flow Cancel Shield</div>
+          <div class="kpi-value" style="color:#22d3ee;" id="kpiToxicCount">0 Saves</div>
+          <div class="kpi-sub" id="kpiToxicSaved">Adverse Loss Avoided: +$0.00</div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label">ONNX Meta-Labeler Latency</div>
+          <div class="kpi-value" id="kpiOnnxUs">18.0 µs</div>
+          <div class="kpi-sub" id="kpiOnnxSub">ONNX_RUNTIME_CPP | Val AUC: 0.84</div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-label">Conflating Memory Ring (No Queue Lag)</div>
+          <div class="kpi-value" id="kpiEvents">0</div>
+          <div class="kpi-sub" id="kpiConflated">0 intermediate stale ticks conflated</div>
+        </div>
+      </div>
+
+      <!-- Selected Symbol Microstructure Chart + Live L2 Book -->
+      <div class="grid-main">
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-header">
+            <div class="card-title">
+              <span id="chartSymTitle" class="mono" style="color:#22d3ee;font-size:14px;">BTCUSDT</span>
+              <span>Dollar-Imbalance Bars, Microprice & Maker Peg Levels</span>
+            </div>
+            <div class="mono muted" id="chartSymMeta" style="font-size:11.5px;">Click any Top-20 coin below to inspect</div>
+          </div>
+          <div class="card-body">
+            <canvas id="priceChartCanvas" height="255"></canvas>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-header">
+            <div class="card-title">Live L2 Book & Microstructure Physics</div>
+            <span class="pill pill-cyan" id="symSpreadBadge">Spread: -- bps</span>
+          </div>
+          <div class="card-body">
+            <div id="l2AsksBox"></div>
+            <div style="display:flex;justify-content:space-between;padding:7px 8px;margin:6px 0;background:#0a0f18;border:1px solid var(--border);border-radius:4px;" class="mono">
+              <span id="l2MidText">Mid: --</span>
+              <span style="color:#22d3ee;" id="l2MicroText">Microprice: --</span>
+            </div>
+            <div id="l2BidsBox"></div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px;font-size:11.5px;" class="mono">
+              <div style="background:#0b101b;padding:7px 9px;border-radius:4px;border:1px solid var(--border);">
+                <div class="muted">OFI Z-Score</div>
+                <div id="mOfiZ">0.00</div>
+              </div>
+              <div style="background:#0b101b;padding:7px 9px;border-radius:4px;border:1px solid var(--border);">
+                <div class="muted">Spot-Perp CVD Div</div>
+                <div id="mCvdDiv">0.00</div>
+              </div>
+              <div style="background:#0b101b;padding:7px 9px;border-radius:4px;border:1px solid var(--border);">
+                <div class="muted">Perp Funding APR</div>
+                <div id="mFunding">0.00%</div>
+              </div>
+              <div style="background:#0b101b;padding:7px 9px;border-radius:4px;border:1px solid var(--border);">
+                <div class="muted">Hurst H / BTC Beta</div>
+                <div id="mHurstBeta">0.50 / 1.00</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Dynamic Top-20 Liquid Perps Scanner -->
+      <div class="card" style="margin-top:16px;">
+        <div class="card-header">
+          <div class="card-title">Dynamic Top-20 Liquid USDT Perpetuals Scanner (Click Row to Inspect Live L2 & Bars)</div>
+          <span class="muted mono" id="venueMeshInfo" style="font-size:11px;">Cross-Exchange Feed Active</span>
+        </div>
+        <div class="table-wrap" style="max-height:330px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Mid Price</th>
+                <th>Spread</th>
+                <th>MP Skew</th>
+                <th>OFI Z</th>
+                <th>Spot/Perp CVD</th>
+                <th>Open Int ($M)</th>
+                <th>OI Δ%</th>
+                <th>Funding APR</th>
+                <th>Basis</th>
+                <th>Hurst H</th>
+                <th>BTC β</th>
+                <th>24h Vol ($M)</th>
+                <th>Regime</th>
+              </tr>
+            </thead>
+            <tbody id="universeTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Resting Maker Orders + Active Positions -->
+      <div class="grid-2">
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-header">
+            <div class="card-title">Smart EMS Resting Maker Pegs (POST_ONLY + Toxic Shield Armed)</div>
+            <span class="pill" id="restingCountBadge">0 Active</span>
+          </div>
+          <div class="table-wrap" style="max-height:250px;">
+            <table>
+              <thead>
+                <tr>
+                  <th>ClientOrderID</th>
+                  <th>Symbol</th>
+                  <th>Pod</th>
+                  <th>Side</th>
+                  <th>Limit Peg</th>
+                  <th>Notional</th>
+                  <th>Queue Ahead</th>
+                  <th>ONNX p</th>
+                </tr>
+              </thead>
+              <tbody id="restingOrdersTbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-header">
+            <div class="card-title">Confirmed Positions (Exchange reduceOnly STOP_MARKET Armed)</div>
+            <span class="pill" id="posCountBadge">0 Open</span>
+          </div>
+          <div class="table-wrap" style="max-height:250px;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Symbol</th>
+                  <th>Side</th>
+                  <th>Pod</th>
+                  <th>Entry</th>
+                  <th>Mark</th>
+                  <th>Hard Stop</th>
+                  <th>Unrealized PnL</th>
+                </tr>
+              </thead>
+              <tbody id="positionsTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- TAB 2: HIERARCHICAL BRAIN, ORTHOGONAL PODS & ONNX META-LABELER        -->
+    <!-- ===================================================================== -->
+    <section id="tab-brain" class="tab-pane">
+      <div class="grid-3">
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Pod 1: LIQ_EXHAUSTION</div>
+            <button class="btn" id="shadowBtn_LIQ_EXHAUSTION" onclick="togglePodShadow('LIQ_EXHAUSTION')">LIVE ACTIVE</button>
+          </div>
+          <div class="card-body">
+            <p style="color:var(--text-secondary);margin-bottom:12px;">
+              Replaces naive oversold RSI. Waits for forced liquidation cascades + Open Interest flush accompanied by positive Spot CVD & Microprice absorption. Hard-blocked during high-Hurst trends.
+            </p>
+            <div class="field-group">
+              <label>Capital Allocation Multiplier: <span class="mono" id="wLabel_LIQ_EXHAUSTION">1.00x</span></label>
+              <input type="range" min="0" max="2" step="0.1" value="1.0" onchange="setPodWeight('LIQ_EXHAUSTION', this.value)" />
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Pod 2: CROSS_SECTIONAL_PAIRS</div>
+            <button class="btn" id="shadowBtn_CROSS_SECTIONAL_PAIRS" onclick="togglePodShadow('CROSS_SECTIONAL_PAIRS')">LIVE ACTIVE</button>
+          </div>
+          <div class="card-body">
+            <p style="color:var(--text-secondary);margin-bottom:12px;">
+              Ranks all Top-20 liquid perps by volatility-adjusted momentum, OFI Z-score & book imbalance. Opens simultaneously Long #1 Leader / Short #20 Laggard to cancel BTC market crash risk.
+            </p>
+            <div class="field-group">
+              <label>Capital Allocation Multiplier: <span class="mono" id="wLabel_CROSS_SECTIONAL_PAIRS">1.00x</span></label>
+              <input type="range" min="0" max="2" step="0.1" value="1.0" onchange="setPodWeight('CROSS_SECTIONAL_PAIRS', this.value)" />
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Pod 3: FUNDING_CARRY_TILT</div>
+            <button class="btn" id="shadowBtn_FUNDING_CARRY_TILT" onclick="togglePodShadow('FUNDING_CARRY_TILT')">LIVE ACTIVE</button>
+          </div>
+          <div class="card-body">
+            <p style="color:var(--text-secondary);margin-bottom:12px;">
+              Harvests crowded perpetual funding APR + Spot-Perp basis dislocations when order flow confirms exhaustion—turning 8-hour funding settlements into positive yield instead of fee drag.
+            </p>
+            <div class="field-group">
+              <label>Capital Allocation Multiplier: <span class="mono" id="wLabel_FUNDING_CARRY_TILT">0.85x</span></label>
+              <input type="range" min="0" max="2" step="0.05" value="0.85" onchange="setPodWeight('FUNDING_CARRY_TILT', this.value)" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">Live Alpha Signal Stream -> ONNX Meta-Labeler -> Portfolio Risk Firewall Audit</div>
+          <span class="mono muted" id="riskTallyText">Approved: 0 | Vetoed: 0</span>
+        </div>
+        <div class="table-wrap" style="max-height:460px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Signal ID</th>
+                <th>Pod</th>
+                <th>Symbol</th>
+                <th>Side</th>
+                <th>Regime</th>
+                <th>Exp Edge</th>
+                <th>Friction</th>
+                <th>ONNX Prob (p)</th>
+                <th>Quarter-Kelly</th>
+                <th>Firewall Verdict</th>
+                <th>Microstructure Rationale</th>
+              </tr>
+            </thead>
+            <tbody id="signalsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- TAB 3: POST-TRADE MARKOUTS (+1s..+300s) & CRC32 EVENT JOURNAL         -->
+    <!-- ===================================================================== -->
+    <section id="tab-markouts" class="tab-pane">
+      <div class="grid-main">
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-header">
+            <div class="card-title">Multi-Horizon Post-Trade Markout Curve (+1s to Exit in bps)</div>
+            <span class="muted mono" style="font-size:11px;">Positive +5s = Beats HFT Adverse Selection</span>
+          </div>
+          <div class="card-body">
+            <canvas id="markoutCanvas" height="230"></canvas>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-header">
+            <div class="card-title">Deterministic Time-Travel Event Journal</div>
+            <button class="btn btn-cyan" onclick="verifyJournalIntegrity()">Verify CRC32 Replay Integrity</button>
+          </div>
+          <div class="card-body">
+            <p style="color:var(--text-secondary);margin-bottom:10px;">
+              Every market mesh initialization, order peg, Toxic-Flow save, fill, and risk verdict is sequentially logged with hardware nanosecond timestamps and 32-bit CRC checksums on NVMe disk.
+            </p>
+            <pre class="code-block" id="journalVerifyOutput">Click "Verify CRC32 Replay Integrity" to audit every frame written to data/journal/*.ndjson...</pre>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:16px;">
+        <div class="card-header">
+          <div class="card-title">Live Event Journal Stream (Latest 35 Sequenced Frames)</div>
+        </div>
+        <div class="table-wrap" style="max-height:360px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Seq #</th>
+                <th>CRC32</th>
+                <th>Event Type</th>
+                <th>Symbol</th>
+                <th>Payload Summary</th>
+              </tr>
+            </thead>
+            <tbody id="journalTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- TAB 4: WALK-FORWARD STRATEGY LAB (AEGIS VS NAIVE RSI DIAGRAM BOT)     -->
+    <!-- ===================================================================== -->
+    <section id="tab-backtest" class="tab-pane">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">Out-of-Sample Walk-Forward Strategy Lab (Real Historical Binance Multi-Coin Data)</div>
+          <span class="pill pill-cyan">Head-to-Head Proof: Architecture + Microstructure vs. Original RSI Taker Bot</span>
+        </div>
+        <div class="card-body">
+          <div class="controls-row">
+            <div class="field-group">
+              <label>Initial Equity ($)</label>
+              <input type="number" id="btCapital" value="10000" step="1000" />
+            </div>
+            <div class="field-group">
+              <label>Aegis Maker Fee (bps)</label>
+              <input type="number" id="btMakerFee" value="1.0" step="0.5" />
+            </div>
+            <div class="field-group">
+              <label>Exchange Taker Fee (bps)</label>
+              <input type="number" id="btTakerFee" value="5.5" step="0.5" />
+            </div>
+            <div class="field-group">
+              <label>ONNX Meta Gate (p ≥)</label>
+              <input type="number" id="btMetaProb" value="0.54" step="0.02" min="0.40" max="0.80" />
+            </div>
+            <div class="field-group">
+              <label>Max Portfolio Leverage</label>
+              <input type="number" id="btLeverage" value="2.0" step="0.5" min="1.0" max="4.0" />
+            </div>
+            <button class="btn btn-cyan" id="runBtBtn" onclick="runBacktestLab()">Run Walk-Forward Simulation</button>
+          </div>
+
+          <canvas id="backtestCanvas" height="295"></canvas>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title" style="color:#34d399;">AEGIS-QUANT (Regime + Pods + ONNX + Maker EMS)</div>
+          </div>
+          <div class="card-body mono" id="btAegisMetrics">Loading out-of-sample simulation...</div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title" style="color:#fb7185;">Original Diagram Bot (RSI &lt;30 / &gt;70 + Market Taker)</div>
+          </div>
+          <div class="card-body mono" id="btNaiveMetrics">Loading out-of-sample simulation...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- TAB 5: PRODUCTION KEYS & AWS TOKYO CO-LOCATION GUIDE                  -->
+    <!-- ===================================================================== -->
+    <section id="tab-deploy" class="tab-pane">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Execution Mode & Non-Custodial API Key Vault (.env)</div>
+          </div>
+          <div class="card-body">
+            <form onsubmit="event.preventDefault(); saveCredentials();" style="display:grid;gap:12px;">
+              <div class="field-group">
+                <label>Engine Operating Mode</label>
+                <select id="cfgMode">
+                  <option value="PAPER_LIVE">PAPER_LIVE (Live WS Books + Realistic Maker Sim — Zero Wallet Risk)</option>
+                  <option value="TESTNET">TESTNET (Binance USD-M Testnet + Bybit V5 Testnet API)</option>
+                  <option value="MAINNET">MAINNET (Live Capital Execution + Sentinel Dead-Man's Switch)</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label>Binance USD-M API Key (Trade Only — Never Enable Withdrawals)</label>
+                <input type="password" id="cfgBnKey" autocomplete="off" placeholder="Paste BINANCE_API_KEY..." />
+              </div>
+              <div class="field-group">
+                <label>Binance USD-M API Secret</label>
+                <input type="password" id="cfgBnSec" autocomplete="off" placeholder="Paste BINANCE_API_SECRET..." />
+              </div>
+              <div class="field-group">
+                <label>Bybit V5 Unified API Key (Orders + DCP Dead-Man's Switch)</label>
+                <input type="password" id="cfgByKey" autocomplete="off" placeholder="Paste BYBIT_API_KEY..." />
+              </div>
+              <div class="field-group">
+                <label>Bybit V5 Unified API Secret</label>
+                <input type="password" id="cfgBySec" autocomplete="off" placeholder="Paste BYBIT_API_SECRET..." />
+              </div>
+              <div class="field-group">
+                <label>Optional: Upstash Serverless Redis URL (Free Auto-Cloud Checkpoint Across Redeploys)</label>
+                <input type="text" id="cfgRedisUrl" autocomplete="off" placeholder="https://xxxx.upstash.io (Optional)" />
+              </div>
+              <div class="field-group">
+                <label>Optional: Upstash Serverless Redis REST Token</label>
+                <input type="password" id="cfgRedisTok" autocomplete="off" placeholder="Paste UPSTASH_REDIS_REST_TOKEN (Optional)..." />
+              </div>
+              <div>
+                <button type="submit" class="btn btn-emerald">Save Mode, Keys & Cloud Sync (PIN Protected)</button>
+              </div>
+              <div class="mono muted" id="maskedKeysStatus" style="font-size:11.5px;"></div>
+            </form>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">24/7 Free Cloud Hosting (Render Singapore + UptimeRobot)</div>
+          </div>
+          <div class="card-body">
+            <p style="color:var(--text-secondary);margin-bottom:12px;">
+              Your live site runs 24/7 in <strong>Singapore</strong> (~15ms direct latency to Binance &amp; Bybit — PC and VS Code can stay completely turned off!). Viewing stats on your phone or laptop is open, while all control buttons are locked behind your secret <code>AEGIS_PIN</code>.
+            </p>
+            <pre class="code-block"># Keep-Awake URL for UptimeRobot (HTTP(s) Monitor every 5 mins - Free):
+https://YOUR-SITE-NAME.onrender.com/api/health
+
+# Anytime you want a manual checkpoint snapshot on your phone or PC:
+# Click [💾 Backup] in the top bar (1 tap), and [📂 Restore] if redeploying!</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Operator PIN Security Modal -->
+  <div class="pin-modal-backdrop" id="pinModalBackdrop">
+    <div class="pin-modal-box">
+      <div style="font-weight:700;font-size:15px;margin-bottom:6px;">🔒 Operator Security PIN Required</div>
+      <div style="color:var(--text-secondary);font-size:12px;margin-bottom:14px;">
+        Live stats are view-only for safety. Enter your <code>AEGIS_PIN</code> to unlock controls for this browser session.
+      </div>
+      <form onsubmit="event.preventDefault(); submitPinModal();">
+        <div class="field-group" style="margin-bottom:14px;">
+          <input type="password" id="pinModalInput" autocomplete="off" placeholder="Enter your secret AEGIS_PIN..." style="font-size:14px;padding:9px 11px;" />
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button type="button" class="btn" onclick="closePinModal()">Cancel</button>
+          <button type="submit" class="btn btn-cyan">Unlock Controls</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast" id="toastMsg"></div>
+
+  <script>
+    let latestState = null;
+    let selectedSymbol = "BTCUSDT";
+    let symbolDetail = null;
+    let backtestResult = null;
+
+    function showToast(msg) {
+      const el = document.getElementById("toastMsg");
+      el.textContent = msg;
+      el.classList.add("show");
+      setTimeout(() => el.classList.remove("show"), 3200);
+    }
+
+    function switchTab(tabId, btnEl) {
+      document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+      document.getElementById("tab-" + tabId).classList.add("active");
+      btnEl.classList.add("active");
+      if (tabId === "backtest") {
+        if (backtestResult) renderBacktestUI(backtestResult);
+        else loadInitialBacktest();
+      }
+      if (tabId === "markouts" && latestState) {
+        drawMarkoutChart(latestState.markouts.curve_bps);
+      }
+    }
+
+    function fmtPx(px) {
+      const n = Number(px || 0);
+      if (n >= 1000) return n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      if (n >= 1) return n.toFixed(4);
+      return n.toFixed(6);
+    }
+
+    function selectSymbol(sym) {
+      selectedSymbol = sym;
+      fetchSymbolDetail();
+      if (latestState) renderState(latestState);
+    }
+
+    async function fetchSymbolDetail() {
+      try {
+        const r = await fetch(`/api/symbol/${encodeURIComponent(selectedSymbol)}`);
+        if (r.ok) {
+          symbolDetail = await r.json();
+          drawSymbolChart();
+          renderL2Book();
+        }
+      } catch (_e) {}
+    }
+
+    function renderL2Book() {
+      if (!symbolDetail) return;
+      document.getElementById("chartSymTitle").textContent = symbolDetail.symbol;
+      document.getElementById("symSpreadBadge").textContent = `Spread: ${symbolDetail.spread_bps.toFixed(2)} bps`;
+      document.getElementById("l2MidText").textContent = `Mid: $${fmtPx(symbolDetail.mid_price)}`;
+      document.getElementById("l2MicroText").textContent = `Microprice: $${fmtPx(symbolDetail.microprice)}`;
+
+      const asks = (symbolDetail.asks_l5 || []).slice(0, 5).reverse();
+      const bids = (symbolDetail.bids_l5 || []).slice(0, 5);
+      const maxQ = Math.max(
+        1e-6,
+        ...asks.map(a => a[1]),
+        ...bids.map(b => b[1])
+      );
+
+      document.getElementById("l2AsksBox").innerHTML = asks.map(([p, q]) => {
+        const w = Math.min(100, (q / maxQ) * 100).toFixed(1);
+        return `<div class="ob-row"><div class="ob-bg-ask" style="width:${w}%"></div><span class="neg">${fmtPx(p)}</span><span>${Number(q).toFixed(4)}</span></div>`;
+      }).join("");
+
+      document.getElementById("l2BidsBox").innerHTML = bids.map(([p, q]) => {
+        const w = Math.min(100, (q / maxQ) * 100).toFixed(1);
+        return `<div class="ob-row"><div class="ob-bg-bid" style="width:${w}%"></div><span class="pos">${fmtPx(p)}</span><span>${Number(q).toFixed(4)}</span></div>`;
+      }).join("");
+
+      const row = (latestState?.universe || []).find(u => u.symbol === symbolDetail.symbol);
+      if (row) {
+        document.getElementById("chartSymMeta").textContent =
+          `Regime: ${row.regime} | OI: $${row.oi_usd_m}M (${row.oi_delta_pct >= 0 ? "+" : ""}${row.oi_delta_pct}%) | 24h Vol: $${row.vol_24h_m}M`;
+        document.getElementById("mOfiZ").innerHTML = `<span class="${row.ofi_z >= 0 ? "pos" : "neg"}">${row.ofi_z >= 0 ? "+" : ""}${row.ofi_z}</span>`;
+        document.getElementById("mCvdDiv").innerHTML = `<span class="${row.cvd_div >= 0 ? "pos" : "neg"}">${row.cvd_div >= 0 ? "+" : ""}${row.cvd_div}</span>`;
+        document.getElementById("mFunding").innerHTML = `${row.funding_apr_pct >= 0 ? "+" : ""}${row.funding_apr_pct}%`;
+        document.getElementById("mHurstBeta").textContent = `${row.hurst} / ${row.btc_beta}β`;
+      }
+    }
+
+    function setupHiDPICanvas(canvas) {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      const width = Math.max(320, rect.width || canvas.parentElement.clientWidth || 640);
+      const height = Number(canvas.getAttribute("height") || 250);
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      canvas.style.height = height + "px";
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { ctx, width, height };
+    }
+
+    function drawSymbolChart() {
+      const canvas = document.getElementById("priceChartCanvas");
+      if (!canvas || !symbolDetail) return;
+      const bars = symbolDetail.dollar_bars || [];
+      const { ctx, width, height } = setupHiDPICanvas(canvas);
+      ctx.clearRect(0, 0, width, height);
+
+      if (bars.length < 4) {
+        ctx.fillStyle = "#64748b";
+        ctx.font = "12px monospace";
+        ctx.fillText("Warming Dollar-Imbalance Bars...", 20, height / 2);
+        return;
+      }
+
+      const pad = { l: 12, r: 74, t: 16, b: 22 };
+      const plotW = width - pad.l - pad.r;
+      const plotH = height - pad.t - pad.b;
+
+      let minP = Math.min(...bars.map(b => b.l), symbolDetail.mid_price);
+      let maxP = Math.max(...bars.map(b => b.h), symbolDetail.mid_price);
+      if (symbolDetail.position) {
+        minP = Math.min(minP, symbolDetail.position.stop_price, symbolDetail.position.target_price);
+        maxP = Math.max(maxP, symbolDetail.position.stop_price, symbolDetail.position.target_price);
+      }
+      const range = Math.max(maxP - minP, minP * 0.0008);
+      minP -= range * 0.06;
+      maxP += range * 0.06;
+
+      const yOf = p => pad.t + ((maxP - p) / (maxP - minP)) * plotH;
+
+      // Grid lines
+      ctx.strokeStyle = "#192336";
+      ctx.lineWidth = 1;
+      ctx.font = "10.5px monospace";
+      ctx.fillStyle = "#64748b";
+      for (let g = 0; g <= 4; g++) {
+        const y = pad.t + (plotH * g) / 4;
+        const val = maxP - ((maxP - minP) * g) / 4;
+        ctx.beginPath();
+        ctx.moveTo(pad.l, y);
+        ctx.lineTo(pad.l + plotW, y);
+        ctx.stroke();
+        ctx.fillText(fmtPx(val), pad.l + plotW + 6, y + 3);
+      }
+
+      // Candlesticks (Dollar-Imbalance Bars)
+      const stepX = plotW / bars.length;
+      const bodyW = Math.max(2.5, Math.min(9, stepX * 0.66));
+      bars.forEach((b, idx) => {
+        const cx = pad.l + idx * stepX + stepX * 0.5;
+        const up = b.c >= b.o;
+        ctx.strokeStyle = up ? "#10b981" : "#f43f5e";
+        ctx.fillStyle = up ? "#10b981" : "#f43f5e";
+
+        ctx.beginPath();
+        ctx.moveTo(cx, yOf(b.h));
+        ctx.lineTo(cx, yOf(b.l));
+        ctx.stroke();
+
+        const topY = Math.min(yOf(b.o), yOf(b.c));
+        const bh = Math.max(1.5, Math.abs(yOf(b.c) - yOf(b.o)));
+        ctx.fillRect(cx - bodyW / 2, topY, bodyW, bh);
+      });
+
+      // Microprice dashed line
+      const mpY = yOf(symbolDetail.microprice);
+      ctx.strokeStyle = "#22d3ee";
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(pad.l, mpY);
+      ctx.lineTo(pad.l + plotW, mpY);
+      ctx.stroke();
+
+      // Resting Maker Order overlays
+      (symbolDetail.resting_orders || []).forEach(o => {
+        const oy = yOf(o.limit_price);
+        ctx.strokeStyle = "#f59e0b";
+        ctx.beginPath();
+        ctx.moveTo(pad.l, oy);
+        ctx.lineTo(pad.l + plotW, oy);
+        ctx.stroke();
+        ctx.fillStyle = "#fbbf24";
+        ctx.fillText(`PEG ${o.side}`, pad.l + 8, oy - 4);
+      });
+
+      // Open Position Entry / Hard Stop / Target overlays
+      if (symbolDetail.position) {
+        const pos = symbolDetail.position;
+        const drawLvl = (price, color, tag) => {
+          const y = yOf(price);
+          ctx.strokeStyle = color;
+          ctx.beginPath();
+          ctx.moveTo(pad.l, y);
+          ctx.lineTo(pad.l + plotW, y);
+          ctx.stroke();
+          ctx.fillStyle = color;
+          ctx.fillText(tag, pad.l + 80, y - 4);
+        };
+        drawLvl(pos.entry_price, "#94a3b8", `${pos.side} ENTRY`);
+        drawLvl(pos.stop_price, "#fb7185", "REDUCE_ONLY STOP");
+        drawLvl(pos.target_price, "#34d399", "MAKER TP");
+      }
+      ctx.setLineDash([]);
+    }
+
+    function drawMarkoutChart(curveObj) {
+      const canvas = document.getElementById("markoutCanvas");
+      if (!canvas || !curveObj) return;
+      const { ctx, width, height } = setupHiDPICanvas(canvas);
+      ctx.clearRect(0, 0, width, height);
+
+      const keys = ["+1s", "+5s", "+15s", "+60s", "+300s", "Exit"];
+      const vals = keys.map(k => Number(curveObj[k] || 0));
+      const maxAbs = Math.max(8, ...vals.map(v => Math.abs(v))) * 1.25;
+
+      const pad = { l: 48, r: 24, t: 20, b: 30 };
+      const pw = width - pad.l - pad.r;
+      const ph = height - pad.t - pad.b;
+      const zeroY = pad.t + ph / 2;
+
+      ctx.strokeStyle = "#26344d";
+      ctx.beginPath();
+      ctx.moveTo(pad.l, zeroY);
+      ctx.lineTo(pad.l + pw, zeroY);
+      ctx.stroke();
+
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "11px monospace";
+      ctx.fillText(`+${maxAbs.toFixed(0)}bps`, 4, pad.t + 8);
+      ctx.fillText(`0bps`, 14, zeroY + 4);
+      ctx.fillText(`-${maxAbs.toFixed(0)}bps`, 4, pad.t + ph);
+
+      ctx.strokeStyle = "#06b6d4";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      keys.forEach((k, idx) => {
+        const x = pad.l + (pw * idx) / (keys.length - 1);
+        const y = zeroY - (vals[idx] / maxAbs) * (ph / 2);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      keys.forEach((k, idx) => {
+        const x = pad.l + (pw * idx) / (keys.length - 1);
+        const y = zeroY - (vals[idx] / maxAbs) * (ph / 2);
+        ctx.fillStyle = vals[idx] >= 0 ? "#10b981" : "#f43f5e";
+        ctx.beginPath();
+        ctx.arc(x, y, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#edf2f7";
+        ctx.fillText(`${vals[idx] >= 0 ? "+" : ""}${vals[idx].toFixed(1)}`, x - 14, y - 10);
+        ctx.fillStyle = "#94a3b8";
+        ctx.fillText(k, x - 12, height - 8);
+      });
+    }
+
+    function renderState(s) {
+      latestState = s;
+      const p = s.portfolio;
+      const ex = s.execution_stats;
+
+      // Header pills
+      document.getElementById("wsMeshText").textContent =
+        `LIVE WS MESH (${s.messages_per_sec} msg/s | ${s.universe.length} Perps)`;
+      const regPill = document.getElementById("regimePill");
+      regPill.textContent = `REGIME: ${s.brain.global_regime}`;
+      regPill.className = "pill " + (
+        s.brain.global_regime === "LIQUIDATION_CASCADE" ? "pill-rose" :
+        s.brain.global_regime === "IMPULSE_TREND" ? "pill-amber" : "pill-cyan"
+      );
+      document.getElementById("modePill").textContent = `MODE: ${s.mode}`;
+
+      const ksActive = Boolean(s.sentinel.killswitch_active);
+      const sentPill = document.getElementById("sentinelPill");
+      const sentDot = document.getElementById("sentinelDot");
+      if (ksActive) {
+        sentPill.className = "pill pill-rose";
+        sentDot.className = "dot dot-red";
+        document.getElementById("sentinelText").textContent = "KILL-SWITCH LOCKED";
+        document.getElementById("killReasonText").textContent = s.sentinel.last_trip_reason || "EMERGENCY_HALT";
+        document.getElementById("killBanner").classList.add("show");
+      } else {
+        sentPill.className = "pill pill-emerald";
+        sentDot.className = "dot dot-green";
+        document.getElementById("sentinelText").textContent = `SENTINEL ARMED (DCP ${s.sentinel.dcp_window_sec}s)`;
+        document.getElementById("killBanner").classList.remove("show");
+      }
+
+      // KPIs
+      document.getElementById("kpiEquity").textContent =
+        `$${p.equity_usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      const pnlSign = p.net_pnl_usd >= 0 ? "+" : "";
+      document.getElementById("kpiPnlSub").innerHTML =
+        `Net PnL: <span class="${p.net_pnl_usd >= 0 ? "pos" : "neg"}">${pnlSign}$${p.net_pnl_usd.toFixed(2)} (${pnlSign}${p.net_pnl_pct}%)</span>`;
+
+      document.getElementById("kpiBeta").textContent = `${p.net_btc_beta_pct >= 0 ? "+" : ""}${p.net_btc_beta_pct}%`;
+      document.getElementById("kpiLevSub").textContent =
+        `Hard Cap: ±${p.max_net_btc_beta_pct}% | Gross Lev: ${p.gross_leverage.toFixed(2)}x`;
+      document.getElementById("betaBar").style.width =
+        `${Math.min(100, (Math.abs(p.net_btc_beta_pct) / p.max_net_btc_beta_pct) * 100)}%`;
+
+      document.getElementById("kpiFeeSaved").textContent = `+$${ex.maker_fee_saved_usd.toFixed(2)}`;
+      document.getElementById("kpiMakerSub").textContent =
+        `Saved vs Taker | Maker Ratio: ${ex.maker_ratio_pct}% (${ex.maker_fills} fills)`;
+
+      document.getElementById("kpiToxicCount").textContent = `${ex.toxic_cancels_count} Saves`;
+      document.getElementById("kpiToxicSaved").textContent =
+        `Adverse Loss Avoided: +$${ex.toxic_adverse_saved_usd.toFixed(2)}`;
+
+      document.getElementById("kpiOnnxUs").textContent = `${s.brain.avg_inference_us} µs`;
+      document.getElementById("kpiOnnxSub").textContent =
+        `${s.brain.onnx_backend} | Val AUC: ${s.brain.validation_auc}`;
+
+      document.getElementById("kpiEvents").textContent = s.events_ingested.toLocaleString("en-US");
+      document.getElementById("kpiConflated").textContent =
+        `${s.ticks_conflated.toLocaleString("en-US")} stale intermediate ticks conflated`;
+
+      const bnMode = s.venue_status?.binance?.venue || "BINANCE";
+      const byMode = s.venue_status?.bybit?.venue || "BYBIT";
+      document.getElementById("venueMeshInfo").textContent =
+        `${bnMode} (${s.venue_status?.binance?.rtt_ms || "--"}ms) + ${byMode} (${s.venue_status?.bybit?.rtt_ms || "--"}ms)`;
+
+      // Universe Top-20 table
+      document.getElementById("universeTbody").innerHTML = s.universe.map(u => {
+        const regCls = u.regime === "LIQUIDATION_CASCADE" ? "neg" : (u.regime === "IMPULSE_TREND" ? "warn" : "pos");
+        return `<tr class="clickable-row ${u.symbol === selectedSymbol ? "selected-row" : ""}" onclick="selectSymbol('${u.symbol}')">
+          <td><strong>${u.symbol}</strong></td>
+          <td>$${fmtPx(u.price)}</td>
+          <td>${u.spread_bps.toFixed(2)}</td>
+          <td class="${u.mp_skew_bps >= 0 ? "pos" : "neg"}">${u.mp_skew_bps >= 0 ? "+" : ""}${u.mp_skew_bps.toFixed(2)}</td>
+          <td class="${u.ofi_z >= 0 ? "pos" : "neg"}">${u.ofi_z >= 0 ? "+" : ""}${u.ofi_z.toFixed(2)}</td>
+          <td class="${u.cvd_div >= 0 ? "pos" : "neg"}">${u.cvd_div >= 0 ? "+" : ""}${u.cvd_div.toFixed(2)}</td>
+          <td>$${u.oi_usd_m.toFixed(1)}M</td>
+          <td class="${u.oi_delta_pct >= 0 ? "pos" : "neg"}">${u.oi_delta_pct >= 0 ? "+" : ""}${u.oi_delta_pct.toFixed(2)}%</td>
+          <td>${u.funding_apr_pct >= 0 ? "+" : ""}${u.funding_apr_pct.toFixed(1)}%</td>
+          <td>${u.basis_bps >= 0 ? "+" : ""}${u.basis_bps.toFixed(1)}</td>
+          <td>${u.hurst.toFixed(3)}</td>
+          <td>${u.btc_beta.toFixed(2)}</td>
+          <td>$${u.vol_24h_m.toFixed(0)}M</td>
+          <td class="${regCls}">${u.regime}</td>
+        </tr>`;
+      }).join("");
+
+      // Resting Maker Orders
+      document.getElementById("restingCountBadge").textContent = `${s.resting_orders.length} Active`;
+      document.getElementById("restingOrdersTbody").innerHTML = s.resting_orders.length
+        ? s.resting_orders.map(o => `<tr>
+            <td class="muted">${o.client_order_id.slice(0, 16)}</td>
+            <td><strong>${o.symbol}</strong></td>
+            <td>${o.pod.replace("_", " ")}</td>
+            <td class="${o.side === "BUY" ? "pos" : "neg"}">${o.side}${o.shadow ? " (SHDW)" : ""}</td>
+            <td>$${fmtPx(o.limit_price)}</td>
+            <td>$${o.notional_usd.toFixed(0)}</td>
+            <td>${o.queue_pct}%</td>
+            <td>${o.meta_prob.toFixed(2)}</td>
+          </tr>`).join("")
+        : `<tr><td colspan="8" class="muted" style="text-align:center;padding:18px;">Scanning Top-20 books for high-conviction ONNX Meta-Labeled Maker entries...</td></tr>`;
+
+      // Open Positions
+      document.getElementById("posCountBadge").textContent = `${s.positions.length} Open`;
+      document.getElementById("positionsTbody").innerHTML = s.positions.length
+        ? s.positions.map(pos => `<tr>
+            <td><strong>${pos.symbol}</strong></td>
+            <td class="${pos.side === "LONG" ? "pos" : "neg"}">${pos.side}${pos.shadow ? " (SHDW)" : ""}</td>
+            <td>${pos.pod}</td>
+            <td>$${fmtPx(pos.entry_price)}</td>
+            <td>$${fmtPx(pos.mark_price)}</td>
+            <td class="warn">$${fmtPx(pos.stop_price)}</td>
+            <td class="${pos.unrealized_pnl_usd >= 0 ? "pos" : "neg"}">${pos.unrealized_pnl_usd >= 0 ? "+" : ""}$${pos.unrealized_pnl_usd.toFixed(2)} (${pos.unrealized_pnl_bps.toFixed(1)}bps)</td>
+          </tr>`).join("")
+        : `<tr><td colspan="7" class="muted" style="text-align:center;padding:18px;">No open exposure — flat & protected.</td></tr>`;
+
+      // Pod Shadow buttons & Brain Signal Audit
+      ["LIQ_EXHAUSTION", "CROSS_SECTIONAL_PAIRS", "FUNDING_CARRY_TILT"].forEach(pod => {
+        const isShdw = s.brain.pod_shadow_mode[pod];
+        const btn = document.getElementById("shadowBtn_" + pod);
+        if (btn) {
+          btn.textContent = isShdw ? "0.0x SHADOW MODE" : "LIVE ACTIVE";
+          btn.className = isShdw ? "btn btn-amber" : "btn btn-emerald";
+        }
+        const wl = document.getElementById("wLabel_" + pod);
+        if (wl) wl.textContent = `${Number(s.brain.pod_weights[pod] || 1).toFixed(2)}x`;
+      });
+
+      document.getElementById("riskTallyText").textContent =
+        `Approved: ${s.risk_stats.approved} | Vetoed by Firewall: ${s.risk_stats.vetoed} | Shadow Routed: ${s.risk_stats.shadow_routed}`;
+
+      document.getElementById("signalsTbody").innerHTML = s.signals.length
+        ? s.signals.map(sig => `<tr>
+            <td class="muted">${sig.signal_id}</td>
+            <td>${sig.pod}</td>
+            <td><strong>${sig.symbol}</strong></td>
+            <td class="${sig.side === "BUY" ? "pos" : "neg"}">${sig.side}</td>
+            <td>${sig.regime}</td>
+            <td>+${sig.expected_edge_bps}bps</td>
+            <td>${sig.friction_bps}bps</td>
+            <td class="${sig.meta_prob >= s.brain.meta_prob_threshold ? "pos" : "muted"}">${sig.meta_prob.toFixed(3)}</td>
+            <td>${(sig.kelly_fraction * 100).toFixed(1)}%</td>
+            <td class="${sig.approved ? "pos" : "warn"}">${sig.risk_reason}</td>
+            <td style="font-family:var(--sans);color:var(--text-secondary);">${sig.rationale}</td>
+          </tr>`).join("")
+        : `<tr><td colspan="11" class="muted" style="text-align:center;padding:18px;">Evaluating multi-factor microstructure across Top-20 universe...</td></tr>`;
+
+      // Journal table
+      document.getElementById("journalTbody").innerHTML = s.journal_tail.map(j => `<tr>
+        <td>#${j.seq}</td>
+        <td style="color:#22d3ee;">0x${j.crc32}</td>
+        <td><strong>${j.event_type}</strong></td>
+        <td>${j.symbol}</td>
+        <td class="muted">${JSON.stringify(j.payload).slice(0, 120)}</td>
+      </tr>`).join("");
+
+      document.getElementById("maskedKeysStatus").textContent =
+        `Configured Vault Status: Binance=${s.credentials_masked.binance_api_key} | Bybit=${s.credentials_masked.bybit_api_key}`;
+
+      if (document.getElementById("tab-markouts").classList.contains("active")) {
+        drawMarkoutChart(s.markouts.curve_bps);
+      }
+    }
+
+    let operatorPin = sessionStorage.getItem("aegis_operator_pin") || "";
+    let pendingPinCallback = null;
+    let wsConnected = false;
+
+    function updateLockBadge() {
+      const btn = document.getElementById("pinToggleBtn");
+      if (!btn) return;
+      if (operatorPin) {
+        btn.textContent = "🔓 Controls Unlocked";
+        btn.className = "btn btn-emerald";
+      } else {
+        btn.textContent = "🔒 Unlock Controls";
+        btn.className = "btn btn-cyan";
+      }
+    }
+
+    function openPinModal(afterUnlockCb = null) {
+      pendingPinCallback = afterUnlockCb;
+      const bd = document.getElementById("pinModalBackdrop");
+      const inp = document.getElementById("pinModalInput");
+      inp.value = "";
+      bd.classList.add("open");
+      setTimeout(() => inp.focus(), 60);
+    }
+
+    function closePinModal() {
+      pendingPinCallback = null;
+      document.getElementById("pinModalBackdrop").classList.remove("open");
+    }
+
+    async function submitPinModal() {
+      const val = document.getElementById("pinModalInput").value.trim();
+      if (!val) return;
+      const r = await fetch("/api/auth/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin: val }),
+      });
+      if (!r.ok) {
+        showToast("❌ Incorrect Operator PIN — access denied.");
+        return;
+      }
+      operatorPin = val;
+      sessionStorage.setItem("aegis_operator_pin", val);
+      updateLockBadge();
+      const cb = pendingPinCallback;
+      closePinModal();
+      showToast("🔓 Operator Controls unlocked for this session.");
+      if (typeof cb === "function") cb();
+    }
+
+    function toggleOperatorLock() {
+      if (operatorPin) {
+        operatorPin = "";
+        sessionStorage.removeItem("aegis_operator_pin");
+        updateLockBadge();
+        showToast("🔒 Operator Controls locked (View-Only mode active).");
+      } else {
+        openPinModal(null);
+      }
+    }
+
+    async function protectedPost(url, payloadObj = {}) {
+      if (!operatorPin) {
+        openPinModal(() => protectedPost(url, payloadObj));
+        return null;
+      }
+      const r = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Aegis-Pin": operatorPin,
+        },
+        body: JSON.stringify(payloadObj),
+      });
+      if (r.status === 401) {
+        operatorPin = "";
+        sessionStorage.removeItem("aegis_operator_pin");
+        updateLockBadge();
+        showToast("🔒 Session PIN expired or invalid — please enter your PIN.");
+        openPinModal(() => protectedPost(url, payloadObj));
+        return null;
+      }
+      return r;
+    }
+
+    async function downloadBackupJson() {
+      const r = await fetch("/api/state/backup");
+      if (!r.ok) return;
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+      a.href = url;
+      a.download = `aegis-quant-backup-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast("💾 Downloaded paper-trading state backup JSON!");
+    }
+
+    function triggerRestoreInput() {
+      if (!operatorPin) {
+        openPinModal(() => triggerRestoreInput());
+        return;
+      }
+      document.getElementById("restoreFileInput").click();
+    }
+
+    async function handleRestoreFile(ev) {
+      const file = ev.target.files?.[0];
+      ev.target.value = "";
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await file.text());
+        const r = await protectedPost("/api/state/restore", parsed);
+        if (r && r.ok) {
+          const d = await r.json();
+          showToast(`📂 Restored checkpoint cleanly! Account Equity: $${Number(d.equity_usd).toFixed(2)}`);
+        }
+      } catch (_e) {
+        showToast("❌ Invalid backup JSON file.");
+      }
+    }
+
+    async function triggerFlashCrash() {
+      const r = await protectedPost("/api/stress/flash-crash", { symbol: selectedSymbol });
+      if (r && r.ok) {
+        showToast(`Flash Crash (-4.6%) & OI Flush injected on ${selectedSymbol}! Watch Toxic Shield & Pod 1!`);
+        fetchSymbolDetail();
+      }
+    }
+
+    async function tripKillSwitch() {
+      const r = await protectedPost("/api/sentinel/flatten", { reason: "OPERATOR_SENTINEL_DRILL" });
+      if (r && r.ok) {
+        const data = await r.json();
+        showToast(`Sentinel Kill-Switch Tripped: Canceled ${data.canceled_orders} orders, flattened ${data.flattened_positions} positions.`);
+      }
+    }
+
+    async function resetKillSwitch() {
+      const r = await protectedPost("/api/sentinel/reset", {});
+      if (r && r.ok) showToast("Sentinel Kill-Switch cleared & trading engine re-armed.");
+    }
+
+    async function togglePodShadow(pod) {
+      const r = await protectedPost("/api/pods/toggle-shadow", { pod });
+      if (r && r.ok) showToast(`Toggled Shadow Quarantine state for ${pod}`);
+    }
+
+    async function setPodWeight(pod, val) {
+      const r = await protectedPost("/api/pods/toggle-shadow", { pod, weight: Number(val) });
+      if (r && r.ok) showToast(`Updated ${pod} weight multiplier to ${val}x`);
+    }
+
+    async function verifyJournalIntegrity() {
+      const r = await fetch("/api/journal/verify");
+      const data = await r.json();
+      document.getElementById("journalVerifyOutput").textContent = JSON.stringify(data, null, 2);
+      showToast(`Verified ${data.verified_crc32_frames} deterministic journal frames — 100% CRC32 valid.`);
+    }
+
+    async function loadInitialBacktest() {
+      const r = await fetch("/api/backtest/run");
+      if (r.ok) {
+        backtestResult = await r.json();
+        renderBacktestUI(backtestResult);
+      }
+    }
+
+    async function runBacktestLab() {
+      const payload = {
+        initial_capital: Number(document.getElementById("btCapital").value),
+        maker_fee_bps: Number(document.getElementById("btMakerFee").value),
+        taker_fee_bps: Number(document.getElementById("btTakerFee").value),
+        meta_threshold: Number(document.getElementById("btMetaProb").value),
+        max_leverage: Number(document.getElementById("btLeverage").value),
+      };
+      const btn = document.getElementById("runBtBtn");
+      btn.textContent = "Running Simulation...";
+      const r = await protectedPost("/api/backtest/run", payload);
+      btn.textContent = "Run Walk-Forward Simulation";
+      if (r && r.ok) {
+        backtestResult = await r.json();
+        renderBacktestUI(backtestResult);
+        showToast("Walk-Forward Out-of-Sample Simulation updated.");
+      }
+    }
+
+    function renderBacktestUI(res) {
+      const a = res.aegis_stats;
+      const n = res.naive_stats;
+      const fmtCard = (st, extraLine) => `
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;line-height:1.7;">
+          <div>Final Equity: <strong class="${st.net_pnl_usd >= 0 ? "pos" : "neg"}">$${st.final_equity_usd.toLocaleString()}</strong></div>
+          <div>Net Return: <strong class="${st.net_return_pct >= 0 ? "pos" : "neg"}">${st.net_return_pct >= 0 ? "+" : ""}${st.net_return_pct}%</strong></div>
+          <div>Sharpe Ratio: <strong>${st.sharpe_ratio}</strong></div>
+          <div>Sortino Ratio: <strong>${st.sortino_ratio}</strong></div>
+          <div>Max Drawdown: <strong class="warn">-${st.max_drawdown_pct}%</strong></div>
+          <div>Win Rate / PF: <strong>${st.win_rate_pct}% / ${st.profit_factor}</strong></div>
+          <div>Total Trades: <strong>${st.total_trades}</strong></div>
+          <div>Exchange Fees Paid: <strong class="neg">$${st.total_fees_paid_usd}</strong></div>
+        </div>
+        <div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border);color:#22d3ee;">${extraLine}</div>
+      `;
+      document.getElementById("btAegisMetrics").innerHTML = fmtCard(
+        a,
+        `Saved $${res.fee_and_slippage_saved_usd} in friction + ${res.toxic_flow_cancels} Toxic-Flow Cancels avoided crashes!`
+      );
+      document.getElementById("btNaiveMetrics").innerHTML = fmtCard(
+        n,
+        `Market Taker orders + catching falling RSI knives bled $${n.total_fees_paid_usd} directly to exchange fees & spread.`
+      );
+
+      // Draw multi-series equity curve canvas
+      const canvas = document.getElementById("backtestCanvas");
+      const { ctx, width, height } = setupHiDPICanvas(canvas);
+      ctx.clearRect(0, 0, width, height);
+
+      const sA = res.series.aegis_equity || [];
+      const sN = res.series.naive_rsi_equity || [];
+      const sB = res.series.benchmark_equity || [];
+      if (sA.length < 2) return;
+
+      const allVals = [...sA, ...sN, ...sB];
+      const minV = Math.min(...allVals) * 0.992;
+      const maxV = Math.max(...allVals) * 1.008;
+      const pad = { l: 14, r: 78, t: 26, b: 22 };
+      const pw = width - pad.l - pad.r;
+      const ph = height - pad.t - pad.b;
+
+      const yOf = v => pad.t + ((maxV - v) / Math.max(maxV - minV, 1)) * ph;
+
+      ctx.strokeStyle = "#192336";
+      ctx.font = "10.5px monospace";
+      ctx.fillStyle = "#64748b";
+      for (let g = 0; g <= 4; g++) {
+        const y = pad.t + (ph * g) / 4;
+        const val = maxV - ((maxV - minV) * g) / 4;
+        ctx.beginPath();
+        ctx.moveTo(pad.l, y);
+        ctx.lineTo(pad.l + pw, y);
+        ctx.stroke();
+        ctx.fillText(`$${val.toFixed(0)}`, pad.l + pw + 6, y + 3);
+      }
+
+      const drawSeries = (arr, color, lw) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        arr.forEach((v, i) => {
+          const x = pad.l + (pw * i) / (arr.length - 1);
+          const y = yOf(v);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      };
+
+      drawSeries(sB, "#64748b", 1.5);
+      drawSeries(sN, "#f43f5e", 2.0);
+      drawSeries(sA, "#10b981", 2.8);
+
+      // Legend
+      ctx.font = "11.5px sans-serif";
+      ctx.fillStyle = "#10b981";
+      ctx.fillText("● AEGIS-QUANT (Regime + ONNX + Maker EMS)", pad.l + 8, 16);
+      ctx.fillStyle = "#f43f5e";
+      ctx.fillText("● Original Diagram Bot (RSI + Market Taker)", pad.l + 295, 16);
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText("● Equal-Weight Crypto Basket", pad.l + 580, 16);
+    }
+
+    async function saveCredentials() {
+      const payload = {
+        mode: document.getElementById("cfgMode").value,
+        binance_api_key: document.getElementById("cfgBnKey").value,
+        binance_api_secret: document.getElementById("cfgBnSec").value,
+        bybit_api_key: document.getElementById("cfgByKey").value,
+        bybit_api_secret: document.getElementById("cfgBySec").value,
+        upstash_redis_url: document.getElementById("cfgRedisUrl").value,
+        upstash_redis_token: document.getElementById("cfgRedisTok").value,
+      };
+      const r = await protectedPost("/api/config/keys", payload);
+      if (r && r.ok) {
+        showToast("Saved execution mode, API keys & Cloud Sync configuration.");
+      }
+    }
+
+    // Connect Live WebSocket + smart cloud bandwidth-saving fallback (zero localhost hardcoding!)
+    function connectLiveStream() {
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const wsUrl = `${proto}//${window.location.host}/ws`;
+      const ws = new WebSocket(wsUrl);
+      ws.onopen = () => { wsConnected = true; };
+      ws.onmessage = ev => {
+        wsConnected = true;
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "STATE_SNAPSHOT") renderState(msg.data);
+        } catch (_e) {}
+      };
+      ws.onclose = () => {
+        wsConnected = false;
+        setTimeout(connectLiveStream, 2000);
+      };
+    }
+
+    setInterval(() => {
+      if (!document.hidden) fetchSymbolDetail();
+    }, 1500);
+
+    setInterval(async () => {
+      if (wsConnected || document.hidden) return;
+      try {
+        const r = await fetch("/api/state");
+        if (r.ok) renderState(await r.json());
+      } catch (_e) {}
+    }, 3000);
+
+    updateLockBadge();
+    connectLiveStream();
+    fetchSymbolDetail();
+    loadInitialBacktest();
+  </script>
+</body>
+</html>

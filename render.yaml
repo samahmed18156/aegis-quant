@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: aegis-quant-live
+    runtime: docker
+    region: singapore
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: AEGIS_MODE
+        value: PAPER_LIVE
+      - key: AEGIS_VENUE
+        value: BOTH
+      - key: AEGIS_PIN
+        sync: false

@@ -1,0 +1,32 @@
+# Secrets & Local Env (NEVER commit API keys!)
+.env
+.env.*
+!.env.example
+
+# Python Virtual Environments & Caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime Databases, Journals & Cross-OS Pickles
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/journal/*
+data/engine_heartbeat.json
+data/sentinel_status.json
+data/KILL_SWITCH_ACTIVE
+models/*.pkl
+*.pkl
+
+# Release Archives & OS Artifacts
+*.zip
+uploads/
+.config/
+.DS_Store
+Thumbs.db
