@@ -415,6 +415,6 @@ def test_micro_150_account_mode_and_true_volatility_beta_parity(tmp_path: Path):
 
     verdict = fw.evaluate_signal(dot_sigs[0], dot, {}, 150.0, 150.0, 0.0, False)
     assert verdict.approved is True
-    assert 12.0 <= verdict.approved_notional_usd <= 25.0  # Safe ~0.3x per-pair micro sizing on $150!
+    assert 18.0 <= verdict.approved_notional_usd <= 28.0  # Full ~$20-$27 primary alpha leg on $150!
 
 

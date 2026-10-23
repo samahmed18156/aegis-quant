@@ -173,7 +173,7 @@ class PortfolioRiskFirewall:
             )
 
         # 6. Shadow Quarantine routing (Zero real capital exposed, full live book virtual tracking)
-        min_exchange_floor = 12.0 if eq < 400.0 else 95.0
+        min_exchange_floor = 20.0 if eq < 400.0 else 120.0
         target_notional = max(eq * sig.kelly_fraction * dd_mult, min_exchange_floor)
         target_notional = min(target_notional, eq * inv.max_single_position_pct)
 

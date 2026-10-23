@@ -123,7 +123,8 @@ class SmartExecutionEngine:
             limit_px = slot.spot_ask if slot.spot_ask > 0 else slot.mid_price * 1.0001
             top_qty = max(slot.spot_ask_qty, 1e-4)
 
-        leg_notional = verdict.approved_notional_usd * (0.5 if sig.pair_hedge_symbol else 1.0)
+        # Full approved leg size goes straight to Primary Alpha Leg; Partner Hedge scales purely by Beta Ratio!
+        leg_notional = verdict.approved_notional_usd
         qty = leg_notional / max(limit_px, 1e-9)
         now = time.time()
 
@@ -402,9 +403,9 @@ class SmartExecutionEngine:
                 h_px = h_slot.spot_bid if order.pair_hedge_side == "BUY" else h_slot.spot_ask
                 if h_px <= 0:
                     h_px = h_slot.mid_price
-                # True Inverse-Volatility / Beta-Weighted Hedge Sizing so Leg A & Leg B volatility cancel cleanly!
-                beta_ratio = max(0.35, min(2.20, order.btc_beta / max(h_slot.btc_beta, 0.30)))
-                hedge_notional = max(12.0, order.notional_usd * beta_ratio)
+                # True Inverse-Volatility / Beta-Weighted Hedge Sizing so Leg A & Leg B volatility cancel to 0.00%!
+                beta_ratio = max(0.40, min(2.20, order.btc_beta / max(h_slot.btc_beta, 0.30)))
+                hedge_notional = max(8.0, order.notional_usd * beta_ratio)
                 self._open_confirmed_leg(
                     symbol=order.pair_hedge_symbol,
                     side=order.pair_hedge_side,

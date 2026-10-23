@@ -21,7 +21,7 @@ from aegis.risk import PortfolioRiskFirewall
 from aegis.sensory import SensoryCortex
 from aegis.telemetry import MarkoutAndShadowTelemetry
 
-VERSION_TAG = "2.8"
+VERSION_TAG = "2.9"
 
 
 class AegisQuantEngine:

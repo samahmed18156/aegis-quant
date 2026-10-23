@@ -76,7 +76,7 @@ class RiskInvariants(BaseModel):
     initial_equity_usd: float = float(os.getenv("AEGIS_INITIAL_EQUITY", "10000.0"))
     max_open_pairs: int = 3                           # Concentrates capital into Top-3 A++ ONNX pairs (2 in $150 Micro Mode)
     max_account_leverage: float = 1.5                 # Conservative gross notional ceiling
-    max_single_position_pct: float = 0.16             # Allows clean $22-$25 legs on $150 Micro Mode & tight sizing on $10k
+    max_single_position_pct: float = 0.18             # Clean ~$20-$27 legs on $150 Micro Mode (~0.55x safe total lev)
     max_net_btc_beta_pct: float = 0.12                # Strict ±12% Market-Neutral Beta Firewall (blocks naked directional risk!)
     max_daily_drawdown_pct: float = 0.030             # 3.0% 24h loss triggers automatic Sentinel Kill-Switch
     drawdown_throttle_start_pct: float = 0.015        # Scale Kelly down linearly starting at 1.5% drawdown
