@@ -65,6 +65,8 @@ class PortfolioRiskFirewall:
 
     def __init__(self, config: EngineConfig) -> None:
         self.config = config
+        # v3.0 (2.4): set by the engine. True => all signals are shadow-only (no real orders).
+        self.model_shadow_only: bool = True   # fail-closed default
         self.total_approved: int = 0
         self.total_vetoed: int = 0
         self.total_shadow_routed: int = 0
@@ -85,6 +87,12 @@ class PortfolioRiskFirewall:
         net_usd = sum(p.signed_notional_usd for p in live_positions)
         net_btc_beta_usd = sum(p.signed_notional_usd * p.btc_beta for p in live_positions)
         unrealized_usd = sum(p.unrealized_pnl_usd for p in live_positions)
+
+        # v3.0: shadow book is measured separately so paper-mode pair neutrality is verifiable.
+        shadow_positions = [p for p in positions.values() if p.shadow]
+        shadow_beta_usd = sum(p.signed_notional_usd * p.btc_beta for p in shadow_positions)
+        shadow_gross = sum(p.notional_usd for p in shadow_positions)
+        shadow_upnl = sum(p.unrealized_pnl_usd for p in shadow_positions)
         return {
             "gross_notional_usd": round(gross_usd, 2),
             "gross_leverage": round(gross_usd / eq, 4),
@@ -92,7 +100,18 @@ class PortfolioRiskFirewall:
             "net_btc_beta_usd": round(net_btc_beta_usd, 2),
             "net_btc_beta_pct": round(net_btc_beta_usd / eq, 4),
             "unrealized_pnl_usd": round(unrealized_usd, 2),
+            "shadow_positions": len(shadow_positions),
+            "shadow_gross_notional_usd": round(shadow_gross, 2),
+            "shadow_net_btc_beta_pct": round(shadow_beta_usd / eq, 4),
+            "shadow_unrealized_pnl_usd": round(shadow_upnl, 2),
         }
+
+    def _hedge_leg_confirmed(self, positions: Dict[str, PositionRecord], pair_group_id: Optional[str]) -> bool:
+        """v3.0: Hedge leg is 'confirmed' only when BOTH legs of the pair have real filled positions."""
+        if not pair_group_id:
+            return False
+        legs = [p for p in positions.values() if p.pair_group_id == pair_group_id and not p.shadow]
+        return len(legs) >= 2
 
     def evaluate_signal(
         self,
@@ -137,14 +156,20 @@ class PortfolioRiskFirewall:
             self._bump_veto("SPREAD_TOXIC")
             return RiskVerdict(False, False, 0.0, f"SPREAD_TOXIC ({slot.spread_bps:.2f}bps)", 0.0, 0.0, dd_mult)
 
-        # 4. Expected Edge >= 2.5x Round-Trip Friction Gate
+        # 4. Expected Edge >= 2.5x Round-Trip Friction Gate (v3.0: includes taker stop-exit, slippage, funding)
         sign = 1.0 if sig.side == "BUY" else -1.0
         # 1 hour holding fraction of 8h funding rate headwind (only if paying funding)
         funding_cost_bps = max(0.0, sign * slot.funding_rate_8h * 10_000.0 * 0.25)
+        # v3.0: add taker stop-exit cost + realistic slippage haircut
+        taker_stop_cost_bps = inv.catastrophic_stop_pct * 100.0 * 0.5  # expected half of stop width in bps
+        slippage_haircut_bps = max(1.0, 0.5 * slot.spread_bps)  # conservative adverse-selection haircut
         est_friction_bps = (
-            2.0 * self.config.ems.maker_fee_bps
-            + 0.35 * slot.spread_bps
-            + funding_cost_bps
+            2.0 * self.config.ems.maker_fee_bps        # round-trip maker fees
+            + self.config.ems.taker_fee_bps * 0.3       # partial taker fallback on hedge leg
+            + 0.35 * slot.spread_bps                    # spread crossing
+            + slippage_haircut_bps                      # adverse selection
+            + funding_cost_bps                          # funding headwind
+            + taker_stop_cost_bps                       # expected stop-exit cost
         )
         min_required_edge = inv.min_edge_to_friction_ratio * est_friction_bps
         if sig.expected_edge_bps < min_required_edge:
@@ -159,18 +184,28 @@ class PortfolioRiskFirewall:
                 dd_mult,
             )
 
-        # 5. Calibrated ONNX Meta-Labeler Probability Threshold
-        if sig.meta_prob < self.config.meta_prob_threshold or sig.kelly_fraction <= 0.004:
-            self._bump_veto("META_LABELER_LOW_CONFIDENCE")
-            return RiskVerdict(
-                False,
-                False,
-                0.0,
-                f"ONNX_META_FILTER (p={sig.meta_prob:.2f} < {self.config.meta_prob_threshold:.2f})",
-                round(est_friction_bps, 2),
-                0.0,
-                dd_mult,
-            )
+        # 5b. v3.0 (2.4) FAIL-CLOSED: an untrained or stale model may NEVER place real orders.
+        # Shadow trading STILL proceeds — that is how you gather the evidence you need.
+        # We deliberately bypass the meta-probability gate here because an UNTRAINED model
+        # returns an uninformative 0.50 and would otherwise veto everything, leaving you
+        # with zero paper data. Shadow orders cost nothing, so allowing them is safe.
+        forced_shadow = self.model_shadow_only and not pod_is_shadow
+        if self.model_shadow_only:
+            pod_is_shadow = True
+
+        # 5. Calibrated ONNX Meta-Labeler Probability Threshold (real orders only)
+        if not self.model_shadow_only:
+            if sig.meta_prob < self.config.meta_prob_threshold or sig.kelly_fraction <= 0.004:
+                self._bump_veto("META_LABELER_LOW_CONFIDENCE")
+                return RiskVerdict(
+                    False,
+                    False,
+                    0.0,
+                    f"ONNX_META_FILTER (p={sig.meta_prob:.2f} < {self.config.meta_prob_threshold:.2f})",
+                    round(est_friction_bps, 2),
+                    0.0,
+                    dd_mult,
+                )
 
         # 6. Shadow Quarantine routing (Zero real capital exposed, full live book virtual tracking)
         min_exchange_floor = 20.0 if eq < 400.0 else 120.0
@@ -179,11 +214,12 @@ class PortfolioRiskFirewall:
 
         if pod_is_shadow:
             self.total_shadow_routed += 1
+            reason = "SHADOW_UNTRAINED_MODEL" if forced_shadow else "SHADOW_QUARANTINE_VIRTUAL"
             return RiskVerdict(
                 True,
                 True,
                 round(max(target_notional, 100.0), 2),
-                "SHADOW_QUARANTINE_VIRTUAL",
+                reason,
                 round(est_friction_bps, 2),
                 0.0,
                 round(dd_mult, 3),
@@ -206,8 +242,11 @@ class PortfolioRiskFirewall:
                 round(dd_mult, 3),
             )
 
-        # Atomic auto-hedged pairs self-neutralize beta upon fill; unhedged legs carry full directional beta!
-        effective_beta = (0.05 * slot.btc_beta) if sig.pair_hedge_symbol else slot.btc_beta
+        # v3.0: Beta firewall uses REAL confirmed position betas, not an assumed 5% for "hedged" pairs.
+        # For atomic pairs, net beta = sum of (signed_notional * real_beta) across both legs once filled.
+        # Until the hedge leg is confirmed filled, the primary leg carries FULL directional beta.
+        hedge_confirmed = bool(sig.pair_hedge_symbol) and self._hedge_leg_confirmed(positions, sig.pair_group_id)
+        effective_beta = (0.10 * slot.btc_beta) if hedge_confirmed else slot.btc_beta
         trade_signed_beta_usd = sign * target_notional * effective_beta
         current_beta_usd = exp["net_btc_beta_usd"]
         proj_beta_usd = current_beta_usd + trade_signed_beta_usd

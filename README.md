@@ -1,87 +1,179 @@
-# AEGIS-QUANT v2.0 — Event-Sourced Cross-Exchange Microstructure & Execution Engine
+# AEGIS-QUANT v3.0.1
 
-An institutional-grade crypto trading bot & real-time telemetry cockpit built around **Market Microstructure Physics**, **Deterministic Event Sourcing**, **Calibrated ONNX Meta-Labeling**, **Maker Execution with Microsecond Toxic-Flow Protection**, and an **Out-of-Band Survival Watchdog**.
+**A crypto perp trading system that is honest about what it does and does not know.**
 
----
-
-## Architecture Overview (All 7 Pillars Implemented)
-
-```text
-         [ CROSS-EXCHANGE MESH: Binance USD-M + Bybit V5 / OKX Perps ]
-           │  │                                       ▲    │
-  Public   │  │ Derivatives & Book        Idempotent  │    │ Private WS
-  WS Feeds │  │ (L2, Trades, OI,          REST/WS API │    │ (Fills, Pos,
-           ▼  ▼  Funding, Liquidations)   + DCP 10s   │    ▼  Balances)
-┌────────────────────────────────────┐   ┌────────────┴─────────────────┐
-│ 1. SENSORY CORTEX (aegis/sensory)  │   │ 5. SMART EXECUTION (aegis/ems│
-│ • Dynamic Top-20 Liquid Scanner    │   │ • POST_ONLY Microprice Peg   │
-│ • Microprice, OFI, Spot/Perp CVD   │   │ • Toxic-Flow Cancel Shield   │
-│ • Dollar-Imbalance Bars + OI/Fund  │   │ • Confirmed-Fill State Only  │
-└─────────────────┬──────────────────┘   └────────────▲─────────────────┘
-                  │ Zero-Copy Slot Update             │ Approved Intent
-                  ▼                                   │
-┌─────────────────────────────────────────────────────┴─────────────────┐
-│ 2. CONFLATING MEMORY RING & CRC32 EVENT JOURNAL (aegis/journal.py)    │
-│ • Zero stale FIFO backlog + Bit-exact CRC32 verified disk replay      │
-└────────────┬────────────────────────────────────────▲─────────────────┘
-             │ Latest Coherent Market State           │
-             ▼                                        │
-┌────────────────────────────────────┐   ┌────────────┴─────────────────┐
-│ 3. HIERARCHICAL BRAIN (aegis/brain)│   │ 4. PORTFOLIO & RISK FIREWALL │
-│ • Hurst H + Parkinson Vol Regime   │   │ • ±35% Net BTC Beta Ceiling  │
-│ • 3 Orthogonal Alpha Pods          ├──►│ • Edge >= 2.5x Friction Gate │
-│ • ONNX C++ Meta-Labeler (<40 µs)   │   │ • Rolling 24h DD Throttle    │
-└─────────────────┬──────────────────┘   └────────────┬─────────────────┘
-                  │                                   │
-                  ▼                                   ▼
-┌───────────────────────────────────────────────────────────────────────┐
-│ 6 & 7. SENTINEL PARACHUTE + MARKOUT TELEMETRY (sentinel / telemetry)  │
-│ • Independent OS Watchdog Daemon • Native Bybit DCP Dead-Man's Switch │
-│ • +1s/+5s/+15s/+60s/+300s Fill Markouts & Auto 0.0x Shadow Quarantine │
-└───────────────────────────────────────────────────────────────────────┘
-```
+> v3.0 exists because v2.9 was losing money and nobody could tell why.
+> The answer was uncomfortable: the "AI" meta-labeler was trained on a hand-written
+> formula, the backtest peeked at future prices, and paper mode filled hedge legs
+> for free. This release removes all three.
 
 ---
 
-## Project Layout
+## What v3.0 changes
 
-| Path | Responsibility |
-| :--- | :--- |
-| `aegis/config.py` | Typed `Pydantic` configuration, `.env` vault loader, and hard risk invariants |
-| `aegis/scanner.py` | Dynamic **Top-20 Liquid USDT Perpetuals** liquidity, spread, OI & funding scanner |
-| `aegis/connectors/binance.py` | Production Binance USD-M + Spot connector with `clientOrderId` idempotency & auto geo-bridge |
-| `aegis/connectors/bybit.py` | Production Bybit Unified V5 connector with `PostOnly`, `reduceOnly` stops & native `DCP` Dead-Man's Switch |
-| `aegis/sensory.py` | **Pillar 1:** Real-time Microprice, Cont-Kukanov-Stoikov OFI, Spot/Perp CVD Divergence, Dollar Bars |
-| `aegis/journal.py` | **Pillar 2:** Zero-copy LMAX-style Conflating Memory Ring + CRC32-verified Event Journal & SQLite WAL store |
-| `aegis/brain.py` | **Pillar 3:** Hurst/Parkinson Regime Classifier + 3 Orthogonal Alpha Pods + ONNX Runtime Meta-Labeler & Quarter-Kelly |
-| `aegis/risk.py` | **Pillar 4:** Portfolio Net BTC Beta Firewall (`±35%`), `2.5x` Friction Gate, Stale Feed Lock, Drawdown Throttle |
-| `aegis/ems.py` | **Pillar 5:** `POST_ONLY` Maker Pegging, Microsecond Toxic-Flow Cancel Shield, Confirmed-Fill State Machine |
-| `aegis/sentinel.py` | **Pillar 6:** Standalone Out-of-Band Watchdog monitoring heartbeats & enforcing emergency flatten |
-| `aegis/telemetry.py` | **Pillar 7:** Multi-horizon markouts (`+1s` to `Exit`) + automated `0.0x` Shadow Quarantine allocator |
-| `aegis/backtester.py` | Out-of-sample Walk-Forward Lab comparing **AEGIS-QUANT vs. Original RSI Taker Bot** on real historical candles |
-| `ui/index.html` | Real-time institutional trading & telemetry web cockpit (`http://0.0.0.0:8080`) |
+### It fails closed
+No real-trained model → `backend = "UNTRAINED"` → every signal is **shadow-only**.
+No real orders. No exceptions. The dashboard shows a red banner telling you why.
+
+### The meta-labeler learns from real prices
+- Labels come from **triple-barrier** outcomes on real klines (target / stop / time).
+- Training is offline via `train_meta.py` (needs internet) with **purged k-fold CV + embargo**.
+- Probabilities are **isotonic-calibrated**; you get AUC, Brier, a reliability curve, and feature importance.
+- Model output is **ONNX + JSON metadata**. `pickle` is gone — it was both unsafe and a cross-OS liability.
+
+### The backtest cannot lie to itself
+- No synthetic random-walk fallback. If the download fails, it **raises**.
+- No lookahead in the toxic-flow filter (it used next-bar BTC data).
+- Passive fills require **price penetration**, not a touch, plus an adverse-selection haircut.
+- Reports **bootstrap CI, deflated Sharpe, cost sensitivity (1x/2x/3x), a random-entry control**, and an automatic **`NOT STATISTICALLY SIGNIFICANT`** flag.
+
+### Execution is modelled like a real venue
+- The hedge leg does **not** fill for free. It runs a state machine:
+  `primary filled → post-only hedge (5s) → taker/IOC fallback → flatten the primary if still unhedged`.
+- In `TESTNET`/`MAINNET` the hedge order is **actually sent to the exchange** (it previously was not).
+- Paper fills require latency + penetration, so paper results stop overstating quality.
+
+### Security is no longer a suggestion
+- Binds `127.0.0.1` by default. A public `0.0.0.0` bind **refuses to start** without a strong PIN.
+- PIN rules: ≥8 chars, must contain a letter and a digit, common defaults rejected.
+- CORS locked to same-origin or an explicit allowlist. Rate limiting + PIN lockout. Security headers.
+- **`/api/config/keys` removed.** Credentials come from environment variables only.
 
 ---
 
-## Quick Start Commands
+## Architecture
+
+| Pillar | Module | Responsibility |
+|---|---|---|
+| 1 Sensory | `aegis/sensory.py` | Binance + Bybit WS/REST, Top-20 scanner, Bybit kline warmup |
+| 2 State | `aegis/journal.py` | Conflating memory ring, CRC32 event journal, SQLite fills |
+| 3 Alpha | `aegis/brain.py` | Regime classifier, 3 pods, ONNX meta-labeler, empirical edge |
+| 4 Risk | `aegis/risk.py` | Beta firewall, friction gate, drawdown throttle, fail-closed gate |
+| 5 Execution | `aegis/ems.py` | Maker pegging, toxic-flow shield, hedge state machine, cost calibration |
+| 6 Sentinel | `aegis/sentinel.py` | Out-of-band kill switch, deadman DCP |
+| 7 Telemetry | `aegis/telemetry.py`, `aegis/monitor.py` | Markouts, CUSUM drift, expectancy, data recorder |
+
+**New in v3.0:** `aegis/labeling.py`, `aegis/stats.py`, `aegis/monitor.py`, `train_meta.py`, `compare_paper_vs_testnet.py`.
+
+---
+
+## Quick start
 
 ```bash
-# 1. Run all unit & architecture verification tests
-pytest -v
+pip install -r requirements.txt
 
-# 2. Run the Walk-Forward Strategy Lab (AEGIS-QUANT vs. Naive RSI Taker Bot on real Binance data)
-python3 run_backtest.py
+# 1. Train on real data (needs internet) — REQUIRED before any real trading
+python train_meta.py --months 6
 
-# 3. Start the Live Quant Engine + Sentinel Watchdog + Web Cockpit (Port 8080)
-python3 run_cockpit.py
+# 2. Backtest honestly
+python run_backtest.py
+
+# 3. Paper trade
+python run_cockpit.py        # http://127.0.0.1:8080
+```
+
+If you skip step 1, the bot runs **shadow-only**. That is deliberate.
+
+---
+
+## Configuration
+
+| Variable | Default | Notes |
+|---|---|---|
+| `AEGIS_MODE` | `PAPER_LIVE` | `PAPER_LIVE` \| `TESTNET` \| `MAINNET` |
+| `AEGIS_HOST` | `127.0.0.1` | `0.0.0.0` requires a strong `AEGIS_PIN` |
+| `AEGIS_PIN` | *(empty)* | ≥8 chars, letter + digit required for public bind |
+| `AEGIS_CORS_ORIGINS` | *(empty)* | Comma-separated allowlist |
+| `AEGIS_INITIAL_EQUITY` | `10000` | Paper starting balance |
+| `AEGIS_RECORD_DATA` | `0` | `1` records real L2/trade snapshots for future training |
+| `BINANCE_API_KEY/SECRET` | *(empty)* | Environment only — no UI endpoint |
+| `BYBIT_API_KEY/SECRET` | *(empty)* | Environment only |
+
+---
+
+## Deployment (Render free tier)
+
+```yaml
+services:
+  - type: web
+    name: aegis-quant
+    runtime: python
+    region: singapore
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python run_cockpit.py
+    envVars:
+      - key: AEGIS_HOST
+        value: 0.0.0.0            # required by Render
+      - key: AEGIS_PIN
+        generateValue: false      # SET THIS YOURSELF: 12+ random chars
+      - key: AEGIS_MODE
+        value: PAPER_LIVE
+```
+
+**Before you deploy:**
+1. Set `AEGIS_PIN` to a long random string. Without it the container **will not start** (that is the point).
+2. Keep `AEGIS_MODE=PAPER_LIVE`. `MAINNET` requires a trained model *and* a passing backtest.
+3. Add an UptimeRobot 5-minute ping to `/api/health` to stop free-tier spin-down.
+4. Free tier has ephemeral disk — state is restored from the checkpoint; a restart loses recordings.
+
+---
+
+## Measured result (read this)
+
+Trained on 6 months of real 15m klines across 8-10 majors:
+
+| Feature set | CV AUC | Verdict |
+|---|---|---|
+| Price-only | **0.4920** | no edge |
+| + real taker flow + cross-sectional rank | **0.4973** | no edge |
+| Pair-spread (market-neutral target) | **0.5017** | no edge |
+| Shuffled-label control | **0.5000** | pipeline verified clean |
+
+**The model has no predictive power on OHLCV data at this horizon.** The engine
+therefore refuses it: `MIN_ACCEPTABLE_AUC = 0.52` forces `UNTRAINED_LOW_AUC` and
+shadow-only. This is the system working correctly.
+
+What to do next: collect real L2/trade microstructure with `AEGIS_RECORD_DATA=1`,
+then retrain. Do not trade real money on the current model.
+
+---
+
+## Honest limitations
+
+These are real and are not going away:
+
+- **Klines are not order-book data.** `train_meta.py` trains on OHLCV, so 7 of the 12 features are neutral constants. Live microstructure features are only populated at runtime. Record them with `AEGIS_RECORD_DATA=1` and retrain later for a genuinely better model.
+- **A backtest is a hypothesis, not a forecast.** Regime change, fee changes, and latency all invalidate it.
+- **$150 is a micro account.** Exchange minimum notionals and fixed fees dominate. The expectancy calculator in the UI will tell you when the math is hopeless — believe it.
+- **No profit guarantee.** v3.0 makes the system *measurable*. It does not make it *profitable*. Anyone who tells you otherwise is selling something.
+
+---
+
+## Deploying
+
+See **[DEPLOY.md](DEPLOY.md)** for the full Render walkthrough, including the
+PIN requirement that will stop the service from booting if it is weak.
+
+Quick version:
+```bash
+python preflight.py --pin "YourPin123"       # local checks
+./push_cloud.ps1                              # push -> Render auto-deploys
+python preflight.py --url https://your-app.onrender.com --pin "YourPin123"
 ```
 
 ---
 
-## Production AWS Tokyo (`ap-northeast-1`) Go-Live Checklist
+## Tests
 
-1. Deploy on Ubuntu 24.04 in **AWS `ap-northeast-1` (Tokyo)** (~1.2–2.8ms RTT to Binance & Bybit matching engines).
-2. Create **two separate API keys** per exchange (**NEVER** enable Withdrawal permissions):
-   - Primary Key: `Spot & Margin / Derivatives Orders`
-   - Sentinel Key: `Read + Cancel + Reduce-Only Close ONLY`
-3. Start for **2–4 weeks in `PAPER_LIVE`**, inspect your `+5s` Markout curve in **Tab 3**, then test min-notional orders (`$50–$100`, `1x` leverage) before scaling capital.
+```bash
+python -m pytest tests/ -v
+```
+
+44 tests covering: per-slot regime classification, no-lookahead, fail-closed UNTRAINED, triple-barrier labeling, purge/embargo, deflated Sharpe, CUSUM drift, hedge state machine, beta firewall on real positions, security defaults, and version consistency.
+
+---
+
+## License
+
+Private / personal use. No warranty. Trading loses money. Size accordingly.

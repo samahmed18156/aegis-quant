@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AEGIS-QUANT v2.0 — Event-Sourced Microstructure & Execution Cockpit</title>
+  <title>AEGIS-QUANT v3.0 — Event-Sourced Microstructure & Execution Cockpit</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%2306b6d4'/></svg>" />
   <style>
     :root {
@@ -393,7 +393,7 @@
       line-height: 1.55;
     }
 
-    /* Operator PIN Modal & Mobile Responsive Enhancements (v2.5 Cloud Edition) */
+    /* Operator PIN Modal & Mobile Responsive Enhancements (v3.0) */
     .pin-modal-backdrop {
       display: none;
       position: fixed;
@@ -426,13 +426,16 @@
 </head>
 <body>
 
+  <!-- v3.0 HONESTY BANNER: training state + drift + expectancy -->
+  <div id="honestyBanner" style="display:none; padding:12px 18px; font-family:inherit; font-size:13px; line-height:1.55; border-bottom:1px solid rgba(255,255,255,0.08);"></div>
+
   <!-- Top Institutional Command Header -->
   <header class="topbar">
     <div class="brand">
       <div class="brand-mark">AQ</div>
       <div>
-        <div class="brand-title">AEGIS-QUANT <span class="muted mono" style="font-size:12px;">v2.9</span></div>
-        <div class="brand-sub">24/7 Cloud Live Site • Native Singapore/Tokyo Mesh • PIN-Protected Controls</div>
+        <div class="brand-title">AEGIS-QUANT <span class="muted mono" style="font-size:12px;">v3.0.1</span></div>
+        <div class="brand-sub">24/7 Cloud Live Site • Singapore Mesh • PIN-Protected Controls • Fail-Closed by Design</div>
       </div>
     </div>
 
@@ -1204,7 +1207,60 @@ https://aegis-quant-live-4xjk.onrender.com/api/health
       });
     }
 
+    function renderHonestyBanner(s) {
+      const el = document.getElementById('honestyBanner');
+      if (!el) return;
+      const ts = s.training_state || {};
+      const ex = s.expectancy || {};
+      const dr = s.drift || {};
+      const msgs = [];
+      let bg = '';
+
+      if (ts.shadow_only) {
+        bg = 'background:linear-gradient(90deg, rgba(220,38,38,0.22), rgba(220,38,38,0.06)); border-left:4px solid #ef4444;';
+        msgs.push(
+          `<strong style="color:#fca5a5;">SHADOW-ONLY MODE</strong> — ` +
+          (ts.low_auc
+            ? `<strong>model has NO EDGE</strong> (CV AUC ${Number(ts.cv_auc||0).toFixed(3)} &lt; ${ts.min_acceptable_auc||0.52}). ` +
+              'A near-coin-flip model would pass the probability gate on base rate alone. Do NOT trade this.'
+            : (ts.trained
+                ? 'model is stale. Re-run <code>train_meta.py</code>.'
+                : 'no real-trained model. Run <code>python train_meta.py --months 6</code>.')) +
+          ` <span style="opacity:.75;">No real orders can be placed until a valid, fresh ONNX model is loaded.</span>`
+        );
+      } else {
+        bg = 'background:linear-gradient(90deg, rgba(16,185,129,0.16), rgba(16,185,129,0.03)); border-left:4px solid #10b981;';
+        msgs.push(`<strong style="color:#6ee7b7;">TRAINED</strong> — backend <code>${ts.backend}</code>` +
+                  (ts.validation_auc ? ` · AUC ${ts.validation_auc}` : '') +
+                  (ts.data_range ? ` · ${ts.data_range}` : ''));
+      }
+
+      if ((dr.degraded_pods || []).length) {
+        msgs.push(`<strong style="color:#fbbf24;">CUSUM DRIFT</strong> — auto-quarantined: ${dr.degraded_pods.join(', ')}`);
+      }
+
+      if (ex.sample_trades > 0) {
+        const perDay = Number(ex.expected_pnl_per_day_usd || 0);
+        const color = perDay > 0 ? '#6ee7b7' : '#fca5a5';
+        msgs.push(
+          `Expectancy: <strong style="color:${color};">$${perDay.toFixed(2)}/day</strong>` +
+          ` · $${Number(ex.expected_pnl_per_month_usd || 0).toFixed(2)}/mo` +
+          ` · net ${Number(ex.net_edge_bps_after_cost || 0).toFixed(1)} bps/trade` +
+          ` · n=${ex.sample_trades}` +
+          (ex.statistically_significant ? '' : ' · <span style="color:#fca5a5;">NOT STATISTICALLY SIGNIFICANT</span>')
+        );
+        if (ex.micro_account_warning) {
+          msgs.push('<span style="opacity:.8;">Micro account: exchange minimums and fixed fees dominate. Treat any profit as noise.</span>');
+        }
+      }
+
+      el.style.cssText += bg;
+      el.innerHTML = msgs.map(m => `<div>${m}</div>`).join('');
+      el.style.display = 'block';
+    }
+
     function renderState(s) {
+      try { renderHonestyBanner(s); } catch (e) { console.warn('banner', e); }
       latestState = s;
       const p = s.portfolio;
       const ex = s.execution_stats;

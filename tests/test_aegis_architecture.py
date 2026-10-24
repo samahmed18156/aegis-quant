@@ -13,6 +13,7 @@ from aegis.journal import ConflatingMemoryRing, DollarBar, EventJournal
 from aegis.risk import PortfolioRiskFirewall, PositionRecord
 from aegis.sentinel import OutOfBandSentinel
 from aegis.telemetry import MarkoutAndShadowTelemetry
+from tests.conftest import StubTrainedLabeler, make_brain_with_stub
 
 
 def _build_warm_slot(ring: ConflatingMemoryRing, symbol: str = "SOLUSDT", base_px: float = 140.0):
@@ -74,20 +75,30 @@ def test_deterministic_crc32_journal_integrity(tmp_path: Path):
     assert replayed[1].payload["saved_bps"] == 11.4
 
 
-def test_onnx_meta_labeler_calibration_and_latency():
-    ml = MetaLabelerEngine()
-    assert ml.validation_auc > 0.72
-    strong_context = np.array([2.4, 0.41, 0.2, 1.5, 1.8, 1.9, 1.7, 2.2, 12.0, 5.0, 0.7, 1.0], dtype=np.float32)
-    toxic_context = np.array([0.5, 0.68, 3.1, 11.5, -2.2, -2.0, -1.8, 0.0, -20.0, -12.0, -0.8, -1.0], dtype=np.float32)
-    p_good, lat_us = ml.predict_proba_single(strong_context)
-    p_bad, _ = ml.predict_proba_single(toxic_context)
-    assert p_good > p_bad + 0.20
-    assert lat_us < 2000.0  # Sub-millisecond inference
+def test_onnx_meta_labeler_calibration_and_latency(tmp_path: Path):
+    """v3.0: with no real-trained model the engine MUST fail closed (UNTRAINED).
 
+    IMPORTANT: this test uses an EMPTY temp models dir on purpose. Pointing at the
+    real models/ folder made the test pass before training and fail after training
+    (the engine correctly loaded the ONNX). Tests must not depend on machine state.
+    """
+    ml = MetaLabelerEngine(models_dir=tmp_path)
+    assert ml.backend == "UNTRAINED", "no model on disk must mean UNTRAINED, never a synthetic trainer"
+    assert ml.model_is_stale is True
+
+    strong_context = np.array([2.4, 0.41, 0.2, 1.5, 1.8, 1.9, 1.7, 2.2, 12.0, 5.0, 0.7, 1.0], dtype=np.float32)
+    prob, lat = ml.predict_proba_single(strong_context)
+    assert prob == 0.50, "untrained model must be uninformative so the risk gate vetoes"
+    assert lat < 5000.0, "inference must stay fast even when uninformative"
+
+    # And a healthy trained stub still behaves like a real calibrated model:
+    stub = StubTrainedLabeler()
+    assert stub.predict_proba_single(strong_context)[0] > 0.60
 
 def test_portfolio_btc_beta_and_friction_firewall():
     cfg = EngineConfig()
     fw = PortfolioRiskFirewall(cfg)
+    fw.model_shadow_only = False
     ring = ConflatingMemoryRing()
     slot = _build_warm_slot(ring, "SOLUSDT", 140.0)
 
@@ -153,6 +164,7 @@ def test_ems_toxic_flow_shield_cancels_before_btc_crash(tmp_path: Path):
     ring = ConflatingMemoryRing()
     slot = _build_warm_slot(ring, "SOLUSDT", 140.0)
     fw = PortfolioRiskFirewall(cfg)
+    fw.model_shadow_only = False
 
     sig = AlphaSignal(
         signal_id="s_maker",
@@ -219,6 +231,7 @@ def test_atomic_pair_auto_hedge_eliminates_legging_risk(tmp_path: Path):
     j = EventJournal(tmp_path / "journal", tmp_path / "pair.db")
     ems = SmartExecutionEngine(cfg, j, ring=ring)
     fw = PortfolioRiskFirewall(cfg)
+    fw.model_shadow_only = False
 
     sig = AlphaSignal(
         signal_id="s_pair",
@@ -240,9 +253,22 @@ def test_atomic_pair_auto_hedge_eliminates_legging_risk(tmp_path: Path):
     order = asyncio.run(ems.submit_approved_signal(sig, verdict, sol_slot, btc_mid=81800.0))
     assert order is not None
 
-    # Simulate passive maker fill on SOLUSDT -> must immediately auto-hedge AVAXUSDT SHORT atomically!
+    # v3.0: primary fill QUEUES a hedge leg — it no longer appears for free.
     ems._execute_confirmed_fill(order, fill_price=order.limit_price, liquidity="MAKER")
     assert "SOLUSDT" in ems.positions and ems.positions["SOLUSDT"].side == "LONG"
+    assert "AVAXUSDT" not in ems.positions, "hedge must NOT fill instantly for free (v3.0 fix 5.1)"
+    assert any(h.state == "POSTED_MAKER" for h in ems.hedge_legs.values())
+
+    # Drive the state machine: mark price traded THROUGH our post-only hedge limit.
+    leg = next(h for h in ems.hedge_legs.values() if h.state == "POSTED_MAKER")
+    if leg.side == "SELL":
+        avax_slot.spot_bid = leg.limit_price * 1.002
+        avax_slot.spot_ask = leg.limit_price * 1.003
+    else:
+        avax_slot.spot_ask = leg.limit_price * 0.998
+        avax_slot.spot_bid = leg.limit_price * 0.997
+    ems._process_hedge_legs(time.time() + 1.0)
+
     assert "AVAXUSDT" in ems.positions and ems.positions["AVAXUSDT"].side == "SHORT"
     exp = fw.compute_portfolio_exposures(ems.positions, 10_000.0)
     assert abs(exp["net_btc_beta_pct"]) < 0.02  # True ~0.0% Net BTC Beta!
@@ -254,14 +280,16 @@ def test_cloud_v25_pin_guard_health_and_checkpoint_roundtrip(tmp_path: Path, mon
     from aiohttp.test_utils import TestClient, TestServer
 
     monkeypatch.setenv("PORT", "10000")
-    monkeypatch.setenv("AEGIS_PIN", "9876")
+    # v3.0: weak PINs (like the old "9876") are rejected at config time.
+    monkeypatch.setenv("AEGIS_PIN", "TestPin9876")
     cfg = EngineConfig(data_dir=tmp_path)
     assert cfg.port == 10000
-    assert cfg.admin_pin == "9876"
+    assert cfg.admin_pin == "TestPin9876"
 
     eng = AegisQuantEngine(cfg)
-    assert eng.verify_pin("9876") is True
-    assert eng.verify_pin("0000") is False
+    assert eng.verify_pin("TestPin9876") is True
+    assert eng.verify_pin("9876") is False
+    assert eng.verify_pin("") is False
 
     # Simulate live paper gains & open hedged position, export bundle, wipe engine, and restore
     eng.ems.realized_pnl_usd = 42.75
@@ -304,7 +332,7 @@ def test_cloud_v25_pin_guard_health_and_checkpoint_roundtrip(tmp_path: Path, mon
             # 4. Authorized flatten with valid X-Aegis-Pin succeeds (200)
             r_auth = await client.post(
                 "/api/sentinel/flatten",
-                headers={"X-Aegis-Pin": "9876"},
+                headers={"X-Aegis-Pin": "TestPin9876"},
                 json={"reason": "AUTHORIZED_TEST"},
             )
             assert r_auth.status == 200
@@ -313,7 +341,7 @@ def test_cloud_v25_pin_guard_health_and_checkpoint_roundtrip(tmp_path: Path, mon
             # 5. Authorized restore brings back exact pre-flatten position & PnL
             r_rest = await client.post(
                 "/api/state/restore",
-                headers={"X-Aegis-Pin": "9876"},
+                headers={"X-Aegis-Pin": "TestPin9876"},
                 json=saved_bundle,
             )
             assert r_rest.status == 200
@@ -342,6 +370,7 @@ def test_maker_queue_fill_on_wide_tick_altcoin_at_best_bid(tmp_path: Path):
     j = EventJournal(tmp_path / "journal", tmp_path / "trx.db")
     ems = SmartExecutionEngine(cfg, j, ring=ring)
     fw = PortfolioRiskFirewall(cfg)
+    fw.model_shadow_only = False
 
     sig = AlphaSignal(
         signal_id="s_trx",
@@ -364,10 +393,25 @@ def test_maker_queue_fill_on_wide_tick_altcoin_at_best_bid(tmp_path: Path):
     assert order is not None
     order.created_ts -= 1.2  # Simulate resting >= 0.8s while queue drains
 
-    for _ in range(5):
+    # v3.0: a maker fill requires price to trade THROUGH our limit (penetration),
+    # plus a latency floor. Merely touching the price is no longer a fill.
+    for _ in range(6):
         ems.on_market_tick(trx, btc_mid=81675.0)
+    assert "TRXUSDT" not in ems.positions, "touch alone must NOT fill (v3.0 realism)"
+
+    trx.spot_ask = order.limit_price * 0.9995   # 5 bps through our bid
+    trx.spot_bid = trx.spot_ask * 0.9999
+    ems.on_market_tick(trx, btc_mid=81675.0)
 
     assert "TRXUSDT" in ems.positions and ems.positions["TRXUSDT"].side == "LONG"
+    # Hedge is queued (not free), then fills when AVAX/BTC trades through.
+    assert "BTCUSDT" not in ems.positions, "hedge must not fill for free"
+    leg = next((h for h in ems.hedge_legs.values() if h.state == "POSTED_MAKER"), None)
+    assert leg is not None
+    btc_hedge_slot = btc
+    btc_hedge_slot.spot_bid = leg.limit_price * 1.002
+    btc_hedge_slot.spot_ask = leg.limit_price * 1.003
+    ems._process_hedge_legs(time.time() + 1.0)
     assert "BTCUSDT" in ems.positions and ems.positions["BTCUSDT"].side == "SHORT"
     assert ems.total_maker_fills >= 1
     j.close()
@@ -378,8 +422,9 @@ def test_micro_150_account_mode_and_true_volatility_beta_parity(tmp_path: Path):
     caps concurrency at max 2 pairs (4 legs), and differentiates high-vol vs low-vol betas."""
     cfg = EngineConfig(data_dir=tmp_path)
     cfg.risk.initial_equity_usd = 150.0
-    brain = HierarchicalBrain(cfg)
+    brain = make_brain_with_stub(cfg)   # v3.0: explicit trained stub for approval-path tests
     fw = PortfolioRiskFirewall(cfg)
+    fw.model_shadow_only = False
     ring = ConflatingMemoryRing()
 
     btc = _build_warm_slot(ring, "BTCUSDT", 82000.0)

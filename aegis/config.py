@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import os
+import re
 from enum import Enum
 from pathlib import Path
 from typing import Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -28,6 +29,26 @@ def _load_dotenv_file(env_path: Path) -> None:
 
 
 _load_dotenv_file(BASE_DIR / ".env")
+
+
+def _is_paas() -> bool:
+    """Detect managed cloud platforms that REQUIRE binding to 0.0.0.0.
+
+    Render, Fly, Railway, Heroku and Docker-style hosts all inject one of these.
+    Without this, a localhost-default build would deploy and then fail the
+    platform health check (the port is open but unreachable from outside).
+    """
+    return any(
+        os.getenv(k)
+        for k in ("RENDER", "RENDER_EXTERNAL_URL", "FLY_APP_NAME", "RAILWAY_ENVIRONMENT", "DYNO")
+    )
+
+
+def _default_host() -> str:
+    explicit = os.getenv("AEGIS_HOST")
+    if explicit:
+        return explicit
+    return "0.0.0.0" if _is_paas() else "127.0.0.1"
 
 
 class ExecutionMode(str, Enum):
@@ -74,34 +95,38 @@ class ExchangeCredentials(BaseModel):
 class RiskInvariants(BaseModel):
     """Hard-coded Risk Firewall & Sentinel invariants. Strategy code cannot override ceilings."""
     initial_equity_usd: float = float(os.getenv("AEGIS_INITIAL_EQUITY", "10000.0"))
-    max_open_pairs: int = 3                           # Concentrates capital into Top-3 A++ ONNX pairs (2 in $150 Micro Mode)
-    max_account_leverage: float = 1.5                 # Conservative gross notional ceiling
-    max_single_position_pct: float = 0.18             # Clean ~$20-$27 legs on $150 Micro Mode (~0.55x safe total lev)
-    max_net_btc_beta_pct: float = 0.12                # Strict ±12% Market-Neutral Beta Firewall (blocks naked directional risk!)
-    max_daily_drawdown_pct: float = 0.030             # 3.0% 24h loss triggers automatic Sentinel Kill-Switch
-    drawdown_throttle_start_pct: float = 0.015        # Scale Kelly down linearly starting at 1.5% drawdown
-    min_edge_to_friction_ratio: float = 2.5           # Expected edge bps MUST exceed 2.5x round-trip friction
-    max_feed_staleness_ms: float = 2500.0             # Block new risk if market packet lag exceeds threshold
-    max_spread_bps: float = 12.0                      # Reject illiquid books wider than 12 bps
-    damped_kelly_fraction: float = 0.25               # Quarter-Kelly sizing discipline
-    catastrophic_stop_pct: float = 0.022              # Mandatory exchange-side STOP_MARKET (reduceOnly=True)
-    dcp_deadman_timeout_sec: int = 10                 # Native Exchange Disconnect Cancel Protection window
+    max_open_pairs: int = 3
+    max_account_leverage: float = 1.5
+    max_single_position_pct: float = 0.18
+    max_net_btc_beta_pct: float = 0.12
+    max_daily_drawdown_pct: float = 0.030
+    drawdown_throttle_start_pct: float = 0.015
+    min_edge_to_friction_ratio: float = 2.5
+    max_feed_staleness_ms: float = 2500.0
+    max_spread_bps: float = 12.0
+    damped_kelly_fraction: float = 0.25
+    catastrophic_stop_pct: float = 0.022
+    dcp_deadman_timeout_sec: int = 10
 
 
 class EMSConfig(BaseModel):
-    maker_fee_bps: float = 1.0                        # 0.01% maker limit fee (0.00% on VIP/promos)
-    taker_fee_bps: float = 5.5                        # 0.055% taker market fee (Bybit/Binance standard)
-    repeg_drift_bps: float = 2.2                      # Re-peg passive order if microprice drifts > 2.2 bps
-    max_resting_sec: float = 22.0                     # Cancel un-filled passive maker intent if edge expires
-    toxic_queue_depletion_ratio: float = 0.65         # Cancel immediately if >65% top queue vanishes
-    toxic_btc_impulse_bps: float = 10.0               # Cancel alt limit if BTC moves >10 bps against order in 500ms
-    toxic_microprice_flip_bps: float = 3.2            # Cancel if local Microprice skew flips violently against side
+    maker_fee_bps: float = 1.0
+    taker_fee_bps: float = 5.5
+    repeg_drift_bps: float = 2.2
+    max_resting_sec: float = 22.0
+    toxic_queue_depletion_ratio: float = 0.65
+    toxic_btc_impulse_bps: float = 10.0
+    toxic_microprice_flip_bps: float = 3.2
+    # Hedge leg risk (v3.0): primary-filled -> post-only hedge -> taker fallback -> flatten primary
+    hedge_post_only_timeout_sec: float = 5.0
+    hedge_taker_fallback: bool = True
+    hedge_max_retry: int = 2
 
 
 class ScannerConfig(BaseModel):
-    universe_size: int = 20                           # Dynamic Top-20 Liquid USDT Perps
-    refresh_interval_sec: float = 90.0                # Re-rank Top-20 liquidity scanner every 90s
-    min_quote_volume_24h_usd: float = 25_000_000.0    # Filter thin coins < $25M daily turnover
+    universe_size: int = 20
+    refresh_interval_sec: float = 90.0
+    min_quote_volume_24h_usd: float = 25_000_000.0
     excluded_bases: List[str] = Field(
         default_factory=lambda: [
             "USDC", "FDUSD", "USDE", "TUSD", "DAI", "BUSD", "USD1",
@@ -113,16 +138,59 @@ class ScannerConfig(BaseModel):
     )
 
 
+class SecurityConfig(BaseModel):
+    """v3.0 Security hardening. Fail-closed by default."""
+    bind_host: str = Field(default_factory=_default_host, validate_default=True)
+    admin_pin: str = Field(default_factory=lambda: os.getenv("AEGIS_PIN", ""), validate_default=True)
+    pin_min_length: int = 8
+    cors_allowed_origin: str = Field(default_factory=lambda: os.getenv("AEGIS_CORS_ORIGIN", ""))
+    cors_allowed_origins_csv: str = Field(default_factory=lambda: os.getenv("AEGIS_CORS_ORIGINS", ""))
+    rate_limit_requests_per_min: int = 60
+    pin_lockout_attempts: int = 5
+    pin_lockout_window_sec: int = 300
+    require_https_public_bind: bool = True
+
+    @field_validator("admin_pin", mode="after")
+    @classmethod
+    def _validate_pin(cls, v: str) -> str:
+        if not v:
+            return v
+        if len(v) < 8:
+            raise ValueError("AEGIS_PIN must be at least 8 characters")
+        if v == "2468" or v == "00000000" or v == "12345678":
+            raise ValueError("AEGIS_PIN must not be a default/common value")
+        if not re.search(r"[A-Za-z]", v) or not re.search(r"\d", v):
+            raise ValueError("AEGIS_PIN must contain at least one letter and one digit")
+        return v
+
+
 class EngineConfig(BaseModel):
     mode: ExecutionMode = ExecutionMode(os.getenv("AEGIS_MODE", "PAPER_LIVE"))
     primary_venue: VenueChoice = VenueChoice(os.getenv("AEGIS_VENUE", "BOTH"))
-    host: str = os.getenv("AEGIS_HOST", "0.0.0.0")
+    host: str = Field(default_factory=_default_host, validate_default=True)
     port: int = Field(default_factory=lambda: int(os.getenv("PORT", os.getenv("AEGIS_PORT", "8080"))))
-    admin_pin: str = Field(default_factory=lambda: os.getenv("AEGIS_PIN", "2468"))
+    admin_pin: str = Field(default_factory=lambda: os.getenv("AEGIS_PIN", ""), validate_default=True)
+
+    @field_validator("admin_pin", mode="after")
+    @classmethod
+    def _validate_pin_engine(cls, v: str) -> str:
+        """Same strength rules as SecurityConfig — enforced even for env-provided values."""
+        if not v:
+            return v
+        if len(v) < 8:
+            raise ValueError("AEGIS_PIN must be at least 8 characters")
+        if v in ("2468", "12345678", "00000000", "password"):
+            raise ValueError("AEGIS_PIN must not be a common/default value")
+        if not any(c.isalpha() for c in v):
+            raise ValueError("AEGIS_PIN must contain at least one letter")
+        if not any(c.isdigit() for c in v):
+            raise ValueError("AEGIS_PIN must contain at least one digit")
+        return v
     upstash_redis_url: str = Field(default_factory=lambda: os.getenv("UPSTASH_REDIS_REST_URL", ""))
     upstash_redis_token: str = Field(default_factory=lambda: os.getenv("UPSTASH_REDIS_REST_TOKEN", ""))
-    decision_interval_ms: int = 1000                  # Conflated deterministic brain evaluation cadence
-    meta_prob_threshold: float = 0.60                 # Sniper threshold: only high-conviction A+ ONNX setups
+    decision_interval_ms: int = 1000
+    meta_prob_threshold: float = 0.60
+    model_stale_after_days: int = 30
     pod_weights: Dict[str, float] = Field(
         default_factory=lambda: {
             "LIQ_EXHAUSTION": 1.15,
@@ -134,6 +202,7 @@ class EngineConfig(BaseModel):
     risk: RiskInvariants = Field(default_factory=RiskInvariants)
     ems: EMSConfig = Field(default_factory=EMSConfig)
     scanner: ScannerConfig = Field(default_factory=ScannerConfig)
+    security: SecurityConfig = Field(default_factory=SecurityConfig)
 
     data_dir: Path = DATA_DIR
 
@@ -152,3 +221,25 @@ class EngineConfig(BaseModel):
     @property
     def killswitch_path(self) -> Path:
         return self.data_dir / "KILL_SWITCH_ACTIVE"
+
+    @property
+    def model_meta_path(self) -> Path:
+        return MODELS_DIR / "meta_labeler_meta.json"
+
+    @property
+    def onnx_path(self) -> Path:
+        return MODELS_DIR / "meta_labeler.onnx"
+
+    def is_public_bind(self) -> bool:
+        return self.host in ("0.0.0.0", "", "*") or self.host.startswith("0.0.0.0")
+
+    def requires_public_pin(self) -> bool:
+        """v3.0: refuse to start on a public bind without a strong PIN."""
+        return self.is_public_bind() and (not self.admin_pin or len(self.admin_pin) < self.security.pin_min_length)
+
+    def cors_origin(self) -> str:
+        if self.security.cors_allowed_origin:
+            return self.security.cors_allowed_origin
+        if self.security.cors_allowed_origins_csv:
+            return self.security.cors_allowed_origins_csv.split(",")[0].strip()
+        return ""

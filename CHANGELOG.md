@@ -1,0 +1,177 @@
+# Changelog
+
+All notable changes to AEGIS-QUANT.
+
+---
+
+## [3.0.1] — 2026-10-24
+
+**Theme: the training result was correct — and that exposed a dangerous gate.**
+
+The first real training run returned **CV AUC 0.4967** (coin flip) on 6 months of
+15m klines. Replication confirmed it exactly (0.4920) with clean shuffled-label
+controls (0.50). The features genuinely have no predictive power at this horizon.
+That is a valid scientific result, not a bug.
+
+But it revealed a critical flaw: **a zero-edge model could still approve trades.**
+
+### Fixed
+
+- **CRITICAL — low-AUC models are now refused.** A model trained on a 63%-positive
+  label set outputs ~0.63 probability regardless of skill. That sails straight
+  through the `0.60` meta gate. New `MIN_ACCEPTABLE_AUC = 0.52`: any model below it
+  is reported as `UNTRAINED_LOW_AUC` and forced to shadow-only, with an
+  uninformative 0.50 probability so it cannot pass the gate.
+- `test_onnx_meta_labeler_calibration_and_latency` was environment-dependent: it
+  passed before training and failed afterwards because the engine correctly loaded
+  the new ONNX. Now uses an isolated `tmp_path`.
+- `train_meta.py` parsed the **wrong kline column** for taker-buy flow (`r[6]`,
+  which is close_time, instead of `r[9]`, taker buy base volume). Order-flow
+  features were therefore never real. Old caches are now explicitly rejected with
+  instructions to re-download.
+- `preflight.py` false alarms: `/api/config/keys -> 401` was labelled "good, gone"
+  (it means the endpoint still exists on v2.9), and a missing `training_state`
+  field on v2.9 was reported OK. Both now report accurately.
+
+### Added
+
+- `deploy.bat` — double-clickable Windows deploy that bypasses the PowerShell
+  execution policy for one run only. `push_cloud.ps1` was blocked by
+  `UnauthorizedAccess` on a default Windows 10 policy.
+- AUC quality gate surfaced in the cockpit banner, `/api/state`, and preflight.
+- Regression tests for the gate (51 tests total).
+
+### Verified negative results (documented, not hidden)
+
+| Feature set | CV AUC | Verdict |
+|---|---|---|
+| Price-only (v3.0 baseline) | 0.4920 | no edge |
+| + real taker-flow + cross-sectional rank | 0.4973 | no edge |
+| Pair-spread target (market-neutral) | 0.5017 | no edge |
+| Shuffled-label control | 0.5000 | pipeline clean |
+
+Conclusion: OHLCV-derived features do not predict a 45 bps / 12-bar triple barrier
+on 15m crypto. **Do not trade this model.** Collect real L2 microstructure with
+`AEGIS_RECORD_DATA=1` and retrain before reconsidering.
+
+---
+
+## [3.0.0] — 2026-10-24
+
+**Theme: honesty over hype.**
+
+v2.9 was down -0.86% after 18 hours of live paper trading. Investigation showed the
+loss was not the main problem — the main problem was that **nobody could tell whether
+the edge was real**, because the meta-labeler was trained on a hand-written formula,
+the backtester used next-bar data, and paper mode filled hedge legs instantly for free.
+v3.0 makes the system measurable and fail-closed.
+
+### Added
+
+**Labeling & training**
+- `aegis/labeling.py` — triple-barrier labels (target / stop / time) from real price paths.
+  Same-bar target+stop collisions resolve pessimistically to STOP.
+- `train_meta.py` — offline trainer: paged kline downloads, purged k-fold CV with embargo,
+  isotonic calibration, AUC/Brier/reliability/feature-importance reporting, ONNX + JSON export.
+- `aegis/stats.py` — bootstrap CIs, probabilistic & deflated Sharpe, purged k-fold splitter,
+  cost sensitivity, random-entry control, significance verdict.
+- `aegis/monitor.py` — CUSUM drift monitor, market data recorder, expectancy calculator.
+
+**Edge estimation**
+- `EdgeEstimate` — empirical forward-return table per (pod, regime, side) with a shrunk
+  lower confidence bound. Sizing uses the **lower bound**; zero/negative edge means no real trade.
+
+**Risk**
+- Fail-closed model gate: `UNTRAINED`/stale model → shadow-only, hard-enforced at the risk firewall.
+- Friction gate now includes taker stop-exit cost and an adverse-selection slippage haircut.
+- Beta firewall uses **real confirmed positions** (both legs filled), not an assumed 5%.
+
+**Execution**
+- Hedge-leg state machine: `post-only → taker/IOC fallback → flatten primary`.
+  Primary unwinds at taker prices if a hedge cannot be established.
+- Hedge orders **actually dispatched to the exchange** in `TESTNET`/`MAINNET` (previously absent).
+- Paper fills require latency (350 ms) **and** price penetration (0.4 bps); touch-alone no longer fills.
+- Cost model calibrated from observed fills, surfaced in the cockpit.
+
+**Observability**
+- Cockpit shows training state (`UNTRAINED` / stale warnings), CUSUM drift per pod,
+  hedge-leg states, execution quality, and an expectancy simulator with micro-account warnings.
+
+**Security**
+- Public bind refuses to start without a strong PIN (≥8 chars, letter + digit, no common defaults).
+- CORS restricted to same-origin or explicit allowlist; security headers on every response.
+- PIN rate limiting and lockout; global per-IP request limiter.
+- `/api/config/keys` removed. Credentials come from environment variables only.
+
+### Fixed
+
+- **1.1** `brain.classify_regimes` reused the last slot's `hurst`/`vol_z` for every symbol.
+  Now each slot is classified from its own stats.
+- **1.2** Backtester toxic-flow filter used the **full next-bar BTC open→close** (lookahead).
+  Now uses only completed-bar information available at entry.
+- **1.3** Backtester silently generated random-walk data when the download failed and cached
+  it as real. Now raises `BACKTEST_DATA_UNAVAILABLE`; only real data is ever cached.
+- **1.4** Live hedge leg was never sent to the exchange. Now dispatched, with fallbacks.
+- **1.5** Beta firewall assumed 5% beta for "hedged" pairs. Now requires two confirmed legs.
+- **1.6** Friction gate ignored stop-exit cost and slippage. Now includes both.
+- **1.7** `pickle.load` removed. Model is ONNX + JSON metadata only.
+- **1.8** Version strings unified at `3.0`; README rewritten without "institutional-grade"
+  or "0.00% beta" claims.
+- **9.1** *(found during deploy prep)* pydantic v2 does not validate `default_factory` values,
+  so an env-supplied `AEGIS_PIN=abcdefgh` (8 letters, no digit) would have been accepted on a
+  PUBLIC bind. Added `validate_default=True` plus an `EngineConfig` validator that mirrors the
+  `SecurityConfig` rules. Regression tests added.
+
+### Changed
+
+- Cloud platforms (Render / Fly / Railway / Heroku) are auto-detected and bind `0.0.0.0`
+  automatically, so a localhost-first default cannot break a PaaS deploy health check.
+- `MetaLabelerEngine` no longer trains synthetically at boot. It loads a model or reports `UNTRAINED`.
+- Default bind changed from `0.0.0.0` to `127.0.0.1`.
+- Empty `AEGIS_PIN` now means **controls locked**, not "controls open".
+- Emergency flatten also cancels in-flight hedge legs.
+- Checkpoints persist hedge legs and the calibrated cost model.
+
+### Removed
+
+- Synthetic meta-labeler dataset generator.
+- `meta_labeler_fallback.pkl` and all pickle usage.
+- `/api/config/keys` endpoint.
+- Random-walk backtest fallback.
+- Marketing claims that the code could not substantiate.
+
+### Deployment tooling (new)
+
+- `preflight.py` — local + post-deploy verification: file presence, security patterns,
+  PIN strength, bind resolution, model state, test suite, live health, PIN lockdown,
+  and removal of the credentials endpoint.
+- `DEPLOY_NOW.ps1` — one-command Windows deploy with PIN validation and live verification.
+- `DEPLOY.md` — step-by-step Render guide including rollback and troubleshooting.
+
+### Migration from v2.9
+
+1. Your `models/meta_labeler_fallback.pkl` is ignored — delete it.
+2. Run `python train_meta.py --months 6`. Without it, the bot is shadow-only.
+3. Set `AEGIS_PIN` before any public deployment, or the app will refuse to start.
+4. Re-run `python run_backtest.py`; old numbers are not comparable (they contained lookahead).
+
+### Known limitations
+
+- Trained on OHLCV only: 7 of 12 features are neutral constants at training time.
+  Use `AEGIS_RECORD_DATA=1` to collect real microstructure, then retrain.
+- No profit guarantee. Backtests are hypotheses and can be invalidated by regime change.
+
+---
+
+## [2.9.0] — previous
+
+Removed hedge-leg `*0.5` halving, raised `min_exchange_floor` to $20 for sub-$400 equity,
+raised `max_single_position_pct` to 0.18, beta-weighted hedge floor of $8.
+
+## [2.8.0]
+
+Exact micro-account beta neutrality; higher-beta-first primary leg ordering.
+
+## [2.7.0]
+
+1-Click $150 Real Micro Mode.

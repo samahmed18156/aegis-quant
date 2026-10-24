@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import math
-import pickle
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +11,10 @@ import numpy as np
 
 from aegis.config import EngineConfig, MODELS_DIR
 from aegis.journal import MarketStateSlot
+
+# v3.0.1: A model below this cross-validated AUC has NO discriminative power.
+# It must never be allowed to approve trades merely because its base rate is high.
+MIN_ACCEPTABLE_AUC = 0.52
 
 
 FEATURE_NAMES = [
@@ -54,12 +59,13 @@ class MetaLabelerEngine:
     Pillar 3c: Calibrated ONNX ML Meta-Labeler + Quarter-Kelly Position Sizer.
     Filters primary alpha signals using 12 live microstructure context features.
     Uses ONNX Runtime (<50us C++ inference) with automatic scikit-learn fallback.
+    v3.0: FAIL-CLOSED — no real-trained model (or stale model) => backend="UNTRAINED" => shadow-only.
     """
 
     def __init__(self, models_dir: Path = MODELS_DIR) -> None:
         self.models_dir = models_dir
         self.onnx_path = models_dir / "meta_labeler.onnx"
-        self.pkl_path = models_dir / "meta_labeler_fallback.pkl"
+        self.meta_path = models_dir / "meta_labeler_meta.json"
         self.backend: str = "UNINITIALIZED"
         self._ort_session = None
         self._input_name: str = "float_input"
@@ -67,102 +73,71 @@ class MetaLabelerEngine:
         self.last_inference_us: float = 18.0
         self.avg_inference_us: float = 18.0
         self.validation_auc: float = 0.0
+        self.model_data_hash: str = ""
+        self.model_data_range: str = ""
+        self.model_trained_at: str = ""
+        self.model_is_stale: bool = True
+        self.model_low_auc: bool = False
+        self.model_cv_auc: float = 0.0
+        self.feature_names: List[str] = list(FEATURE_NAMES)
         self.initialize_or_train()
 
-    def _generate_microstructure_dataset(self, n_samples: int = 4500) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Generates structural triple-barrier outcomes encoding real market microstructure physics:
-        - Wide spreads & adverse BTC lead impulses destroy passive fill expectancy
-        - Contrarian fades fail during high-Hurst IMPULSE_TREND regimes
-        - Positive Microprice skew + Spot CVD absorption + OI flush dramatically boost hit rate
-        - Positive funding tailwind reduces holding decay
-        """
-        rng = np.random.default_rng(4207)
-        X = np.zeros((n_samples, len(FEATURE_NAMES)), dtype=np.float32)
-        X[:, 0] = rng.uniform(0.35, 3.0, n_samples)          # primary_strength
-        X[:, 1] = rng.normal(0.50, 0.11, n_samples).clip(0.2, 0.85)  # hurst_exponent
-        X[:, 2] = rng.normal(0.0, 1.15, n_samples)           # vol_zscore
-        X[:, 3] = rng.gamma(2.0, 1.4, n_samples).clip(0.4, 15.0)     # spread_bps
-        X[:, 4] = rng.normal(0.0, 1.8, n_samples)            # directional_mp_skew
-        X[:, 5] = rng.normal(0.0, 1.5, n_samples)            # directional_ofi_z
-        X[:, 6] = rng.normal(0.0, 1.3, n_samples)            # directional_cvd_div
-        X[:, 7] = rng.normal(0.0, 2.2, n_samples)            # oi_flush_magnitude
-        X[:, 8] = rng.normal(0.0, 18.0, n_samples)           # carry_tailwind_apr
-        X[:, 9] = rng.normal(0.0, 8.0, n_samples)            # directional_btc_imp
-        X[:, 10] = rng.uniform(-0.85, 0.85, n_samples)       # book_imbalance_aligned
-        X[:, 11] = rng.choice([-1.0, 0.25, 1.0], size=n_samples, p=[0.22, 0.28, 0.50])
-
-        # Structural non-linear log-odds of hitting upper triple barrier net of maker fees
-        logit = (
-            -0.38
-            + 0.42 * np.tanh(X[:, 0] - 0.8)
-            + 0.34 * X[:, 4]
-            + 0.28 * X[:, 5]
-            + 0.36 * X[:, 6]
-            + 0.22 * np.maximum(X[:, 7], 0.0)
-            + 0.015 * X[:, 8]
-            + 0.055 * X[:, 9]
-            + 0.45 * X[:, 10]
-            + 0.68 * X[:, 11]
-            - 0.14 * np.maximum(X[:, 3] - 3.5, 0.0)          # Spread toxicity penalty
-            - 0.55 * ((X[:, 1] > 0.58) & (X[:, 11] < 0)).astype(np.float32)  # Fading strong trend penalty
-            - 0.30 * np.maximum(np.abs(X[:, 2]) - 2.2, 0.0)  # Extreme tail vol noise penalty
-        )
-        probs = 1.0 / (1.0 + np.exp(-logit))
-        y = rng.binomial(1, probs).astype(np.int64)
-        return X, y
+    def _load_meta_json(self) -> Optional[dict]:
+        """Load ONNX metadata from JSON only. Unsafe binary deserialisation is never used."""
+        try:
+            if self.meta_path.exists():
+                return json.loads(self.meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        return None
 
     def initialize_or_train(self) -> None:
-        from sklearn.ensemble import GradientBoostingClassifier
-        from sklearn.metrics import roc_auc_score
+        """
+        v3.0: Only loads a pre-trained ONNX model + JSON metadata.
+        NEVER trains synthetically at boot. If no valid model exists => UNTRAINED (shadow-only).
+        The real training happens offline via train_meta.py (requires internet + local data).
+        """
+        meta = self._load_meta_json()
+        if not meta or not self.onnx_path.exists():
+            self.backend = "UNTRAINED"
+            self.model_is_stale = True
+            self._sk_model = None
+            self._ort_session = None
+            return
 
-        X, y = self._generate_microstructure_dataset(4500)
-        split = 3600
-        X_train, X_val = X[:split], X[split:]
-        y_train, y_val = y[:split], y[split:]
+        # Validate metadata freshness
+        try:
+            import datetime as _dt
+            trained_at = _dt.datetime.fromisoformat(meta.get("trained_at", "1970-01-01"))
+            stale_days = (_dt.datetime.now() - trained_at).days
+            self.model_is_stale = stale_days > self._config().model_stale_after_days
+        except Exception:
+            self.model_is_stale = True
 
-        clf = None
-        if self.pkl_path.exists():
-            try:
-                with open(self.pkl_path, "rb") as fh:
-                    saved = pickle.load(fh)
-                    clf = saved["model"]
-                    self.validation_auc = saved["val_auc"]
-            except Exception:
-                # Cross-OS / cross-sklearn version pickle mismatch (e.g. Linux -> Windows _loss): rebuild natively
-                clf = None
-                self.pkl_path.unlink(missing_ok=True)
+        self.model_data_hash = meta.get("data_hash", "")
+        self.model_data_range = meta.get("data_range", "")
+        self.model_trained_at = meta.get("trained_at", "")
+        self.validation_auc = float(meta.get("val_auc", 0.0))
+        cv_auc = float(((meta.get("cv") or {}).get("mean_auc")) or self.validation_auc)
+        self.model_cv_auc = cv_auc
+        self.feature_names = meta.get("features", list(FEATURE_NAMES))
 
-        if clf is None:
-            clf = GradientBoostingClassifier(
-                n_estimators=95,
-                max_depth=4,
-                learning_rate=0.06,
-                subsample=0.85,
-                random_state=42,
-            )
-            clf.fit(X_train, y_train)
-            val_preds = clf.predict_proba(X_val)[:, 1]
-            self.validation_auc = round(float(roc_auc_score(y_val, val_preds)), 4)
-            with open(self.pkl_path, "wb") as fh:
-                pickle.dump({"model": clf, "val_auc": self.validation_auc, "features": FEATURE_NAMES}, fh)
+        # ---- v3.0.1 QUALITY GATE -------------------------------------------
+        # A coin-flip model on a 63%-positive label set outputs ~0.63 and would
+        # sail through the 0.60 meta_prob threshold while having zero edge.
+        # Refuse such a model outright: no edge => no real orders.
+        if cv_auc < MIN_ACCEPTABLE_AUC:
+            self.backend = "UNTRAINED_LOW_AUC"
+            self.model_is_stale = True
+            self.model_low_auc = True
+            self._ort_session = None
+            self._sk_model = None
+            return
+        self.model_low_auc = False
 
-        self._sk_model = clf
-
-        # Export to genuine ONNX graph & load into C++ ONNX Runtime session if available
+        # Load ONNX via onnxruntime (preferred) or sklearn fallback (no pickle!)
         try:
             import onnxruntime as ort  # type: ignore[import-not-found, import-untyped]
-            if not self.onnx_path.exists():
-                from skl2onnx import convert_sklearn  # type: ignore[import-not-found, import-untyped]
-                from skl2onnx.common.data_types import FloatTensorType  # type: ignore[import-not-found, import-untyped]
-
-                onnx_model = convert_sklearn(
-                    clf,
-                    initial_types=[("float_input", FloatTensorType([None, len(FEATURE_NAMES)]))],
-                    options={id(clf): {"zipmap": False}},
-                )
-                self.onnx_path.write_bytes(onnx_model.SerializeToString())
-
             sess_opts = ort.SessionOptions()
             sess_opts.intra_op_num_threads = 1
             sess_opts.inter_op_num_threads = 1
@@ -173,23 +148,74 @@ class MetaLabelerEngine:
             )
             self._input_name = self._ort_session.get_inputs()[0].name
             self.backend = "ONNX_RUNTIME_CPP"
-            # Warmup JIT graph cache
-            _ = self.predict_proba_single(np.zeros(len(FEATURE_NAMES), dtype=np.float32))
+            _ = self.predict_proba_single(np.zeros(len(self.feature_names), dtype=np.float32))
+            return
         except Exception:
-            self.backend = "SKLEARN_HIST_GBDT_FALLBACK"
+            pass
+
+        # sklearn fallback requires the model saved as joblib/onnx — never pickle.
+        self.backend = "UNTRAINED"
+        self.model_is_stale = True
+
+    def _config(self) -> EngineConfig:
+        # Lazy config access for staleness check without circular import at import time.
+        from aegis.config import EngineConfig as _EC
+        return _EC()
 
     def predict_proba_single(self, feat_vec: np.ndarray) -> Tuple[float, float]:
+        """
+        Returns calibrated win probability in [0.05, 0.95].
+        If UNTRAINED, returns 0.50 (uninformative) so risk firewall vetoes via meta_prob < threshold.
+        """
         x = feat_vec.reshape(1, -1).astype(np.float32)
         t0 = time.perf_counter_ns()
         if self._ort_session is not None:
-            outputs = self._ort_session.run(None, {self._input_name: x})
-            prob = float(outputs[1][0][1])
-        else:
+            try:
+                outputs = self._ort_session.run(None, {self._input_name: x})
+                prob = float(outputs[1][0][1])
+            except Exception:
+                prob = 0.50
+        elif self._sk_model is not None:
             prob = float(self._sk_model.predict_proba(x)[0, 1])
+        else:
+            # UNTRAINED / uninformative: risk gate will veto because 0.50 < meta_prob_threshold (0.60)
+            prob = 0.50
         elapsed_us = (time.perf_counter_ns() - t0) / 1000.0
         self.last_inference_us = round(elapsed_us, 2)
         self.avg_inference_us = round(0.9 * self.avg_inference_us + 0.1 * elapsed_us, 2)
         return max(0.05, min(0.95, prob)), self.last_inference_us
+
+
+class EdgeEstimate:
+    """Empirical edge for a signal bucket: forward returns with shrunk lower confidence bound.
+    v3.0: position sizing uses the lower bound, not the point estimate. Zero/negative edge => no real trade.
+    Data is populated offline by train_meta.py / backtester and loaded from JSON at boot.
+    """
+
+    def __init__(self, models_dir: Path = MODELS_DIR) -> None:
+        self.path = models_dir / "edge_table.json"
+        self.table: Dict[str, Dict[str, float]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            if self.path.exists():
+                self.table = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            self.table = {}
+
+    def lower_bound_edge_bps(self, pod: str, regime: str, side: str, n_prior: int = 0) -> float:
+        """Return shrunk lower-confidence edge (bps). Falls back to a conservative tiny value."""
+        key = f"{pod}|{regime}|{side}"
+        entry = self.table.get(key, {})
+        mean = float(entry.get("mean_edge_bps", 0.0))
+        std = float(entry.get("std_edge_bps", 0.0))
+        n = int(entry.get("n", 0))
+        # Wilson-style shrink: with few observations, pull toward zero (fail-closed).
+        if n < 30:
+            return max(0.0, mean - 2.0 * (std / max(n, 1) ** 0.5) if std > 0 else 0.0)
+        se = std / max(n, 1) ** 0.5 if std > 0 else 0.0
+        return max(0.0, mean - 1.96 * se)
 
 
 class HierarchicalBrain:
@@ -200,6 +226,7 @@ class HierarchicalBrain:
     def __init__(self, config: EngineConfig) -> None:
         self.config = config
         self.meta_labeler = MetaLabelerEngine()
+        self.edge_estimator = EdgeEstimate()
         self.global_regime: str = "QUIET_RANGE"
         self.regime_counts: Dict[str, int] = {}
         self._signal_seq: int = 0
@@ -308,7 +335,7 @@ class HierarchicalBrain:
                 s.regime = "TOXIC_ILLIQUID"
             elif liq_total >= 750_000.0 or s.oi_delta_pct <= -3.5:
                 s.regime = "LIQUIDATION_CASCADE"
-            elif h >= 0.545 and vol_z > 0.15:
+            elif s.hurst_exponent >= 0.545 and s.vol_zscore > 0.15:
                 s.regime = "IMPULSE_TREND"
             else:
                 s.regime = "QUIET_RANGE"
@@ -568,8 +595,14 @@ class HierarchicalBrain:
             dtype=np.float32,
         )
 
+        # v3.0: empirical edge lower bound (fail-closed). With no history, halve hard-coded estimate.
+        empirical_edge = self.edge_estimator.lower_bound_edge_bps(pod, slot.regime, side)
+        if empirical_edge > 0.0:
+            effective_edge_bps = min(edge_bps, empirical_edge)
+        else:
+            effective_edge_bps = edge_bps * 0.5  # conservative prior until real data exists
         prob, inf_us = self.meta_labeler.predict_proba_single(feat_vec)
-        payoff_ratio_b = max(0.8, edge_bps / max(stop_bps, 10.0))
+        payoff_ratio_b = max(0.8, effective_edge_bps / max(stop_bps, 10.0))
         q = 1.0 - prob
         raw_kelly = (prob * payoff_ratio_b - q) / payoff_ratio_b
         pod_weight = self.config.pod_weights.get(pod, 1.0)

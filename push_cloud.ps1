@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 
 Write-Host ""
 Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host "  AEGIS-QUANT v2.5 - 1-Command GitHub Cloud Pusher    " -ForegroundColor Cyan
+Write-Host "  AEGIS-QUANT v3.0 - 1-Command GitHub Cloud Pusher    " -ForegroundColor Cyan
 Write-Host "======================================================" -ForegroundColor Cyan
 
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -53,7 +53,7 @@ git remote add origin $RepoUrl
 git add -A
 $status = git status --porcelain
 if ($status) {
-    git commit -m "Deploy AEGIS-QUANT v2.9 Full Alpha Leg Weighting (0.00% Exact Beta)"
+    git commit -m "Deploy AEGIS-QUANT v3.0 - Honest Fail-Closed Release (no synthetic model, no lookahead)"
 }
 
 Write-Host "[PUSHING] Uploading clean codebase to GitHub ($RepoUrl)..." -ForegroundColor Green

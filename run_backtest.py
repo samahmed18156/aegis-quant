@@ -47,7 +47,7 @@ async def _main() -> None:
     a = res["aegis_stats"]
     n = res["naive_stats"]
     print("=" * 78)
-    print(" AEGIS-QUANT v2.0 — OUT-OF-SAMPLE WALK-FORWARD STRATEGY LAB REPORT")
+    print(" AEGIS-QUANT v3.0 — OUT-OF-SAMPLE WALK-FORWARD STRATEGY LAB REPORT")
     print("=" * 78)
     print(f" Universe Tested   : {', '.join(res['meta']['symbols'])}")
     print(f" Interval / Bars   : {res['meta']['interval']} ({res['meta']['bars_tested']} bars)")
@@ -70,6 +70,41 @@ async def _main() -> None:
     print(f" Regime PnL Attribution ($)        : {res['regime_attribution_usd']}")
     print("=" * 78)
 
+
+
+    # ------------------------------------------------------------------
+    # v3.0: HONEST STATISTICS — read this before believing anything above
+    # ------------------------------------------------------------------
+    hs = res.get("honest_stats", {})
+    if hs:
+        ci = hs.get("bootstrap_ci_95", {})
+        dsr = hs.get("deflated_sharpe", {})
+        print("=" * 78)
+        print(" STATISTICAL HONESTY PANEL (v3.0)")
+        print("=" * 78)
+        print(f" Trades                      : {ci.get('n', 0)}")
+        print(f" Mean PnL per trade          : ${ci.get('mean', 0.0):+.4f}")
+        print(f" 95% Bootstrap CI            : [${ci.get('lower', 0.0):+.4f}, ${ci.get('upper', 0.0):+.4f}]")
+        print(f" Sharpe / Deflated threshold : {dsr.get('sharpe', 0.0):+.2f} / {dsr.get('sr0', 0.0):.2f}")
+        print(f" P(true Sharpe > 0)          : {dsr.get('deflated', 0.0):.3f}  (trials={dsr.get('n_trials', 0)})")
+        rb = hs.get("random_entry_benchmark", {})
+        if rb:
+            print(f" Random-entry control        : {rb.get('mean_pnl_bps', 0.0):+.2f} bps/trade (n={rb.get('n_trades', 0)})")
+        print("-" * 78)
+        print(" COST SENSITIVITY (does the edge survive worse fills?)")
+        for row in hs.get("cost_sensitivity", []):
+            flag = "OK  " if row.get("still_profitable") else "DEAD"
+            print(f"   {row['cost_multiplier']:.0f}x costs -> ${row['total_pnl']:+.2f} "
+                  f"(win {row['win_rate_pct']:.1f}%)  [{flag}]")
+        print("-" * 78)
+        verdict = hs.get("significance_verdict", "")
+        if hs.get("is_statistically_significant"):
+            print(f" VERDICT: PASSES minimum bar -> {verdict}")
+            print(" NOTE: passing is not a profit guarantee. It means 'worth paper testing'.")
+        else:
+            print(f" VERDICT: {verdict}")
+            print(" DO NOT TRADE REAL MONEY ON THIS RESULT.")
+        print("=" * 78)
 
 if __name__ == "__main__":
     asyncio.run(_main())

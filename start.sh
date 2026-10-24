@@ -1,25 +1,19 @@
 #!/usr/bin/env bash
+# AEGIS-QUANT v3.0 launcher
 set -euo pipefail
+cd "$(dirname "$0")"
 
-echo "============================================================"
-echo " AEGIS-QUANT v2.0 — Setup & Live Cockpit Launcher"
-echo "============================================================"
-
-if [ ! -d ".venv" ]; then
-  echo "[1/3] Creating local Python virtual environment (.venv)..."
-  python3 -m venv .venv
+if [ ! -f models/meta_labeler_meta.json ]; then
+  echo "======================================================================"
+  echo " WARNING: no trained model found."
+  echo " The bot will run SHADOW-ONLY (no real orders) until you run:"
+  echo "     python train_meta.py --months 6"
+  echo "======================================================================"
 fi
 
-source .venv/bin/activate
-echo "[2/3] Installing / verifying dependencies..."
-pip install -q --upgrade pip
-pip install -q -r requirements.txt
-
-if [ ! -f ".env" ]; then
-  cp .env.example .env
-  chmod 600 .env
-  echo "Created .env from template (default mode: PAPER_LIVE — Zero Real-Money Risk)."
+if [ "${AEGIS_HOST:-127.0.0.1}" = "0.0.0.0" ] && [ -z "${AEGIS_PIN:-}" ]; then
+  echo "ERROR: AEGIS_HOST=0.0.0.0 requires AEGIS_PIN (8+ chars, letter + digit)."
+  exit 1
 fi
 
-echo "[3/3] Starting AEGIS-QUANT Engine + Sentinel Watchdog on http://localhost:8080 ..."
-python3 run_cockpit.py
+exec python run_cockpit.py

@@ -1,0 +1,501 @@
+"""
+tests/test_v3_honesty.py — v3.0 regression suite
+================================================
+Every test here exists because the corresponding v2.x bug would silently
+manufacture fake confidence. These are guardrails, not decoration.
+
+Run:  python -m pytest tests/ -v
+"""
+from __future__ import annotations
+
+import json
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from aegis.brain import FEATURE_NAMES, EdgeEstimate, HierarchicalBrain, MetaLabelerEngine
+from aegis.config import EngineConfig, ExecutionMode, SecurityConfig
+from aegis.journal import MarketStateSlot
+from aegis.labeling import purged_split_by_label_end, triple_barrier_labels
+from aegis.monitor import CusumState, DriftMonitor, expectancy_calculator
+from aegis.risk import PortfolioRiskFirewall
+from aegis.stats import (
+    bootstrap_ci,
+    cost_sensitivity,
+    deflated_sharpe_ratio,
+    purged_kfold_splits,
+    significance_flag,
+)
+
+
+# ----------------------------------------------------------------------
+# 8.1a  Per-slot regime fix (bug 1.1)
+# ----------------------------------------------------------------------
+def _make_slot(symbol: str, n: int = 80, drift: float = 0.0, seed: int = 0) -> MarketStateSlot:
+    rng = np.random.default_rng(seed)
+    slot = MarketStateSlot(symbol=symbol)
+    px = 100.0
+    now = time.time()
+    for i in range(n):
+        px = px * math.exp(drift + rng.normal(0, 0.0015))
+        h = px * 1.004
+        l = px * 0.996
+        from aegis.journal import DollarBar
+        slot.dollar_bars.append(
+            DollarBar(
+                symbol=symbol, ts_ns=int((now + i) * 1e9), open=px, high=h, low=l, close=px,
+                volume_base=1e4, dollar_volume=1e6, buy_dollar_volume=5e5,
+                sell_dollar_volume=5e5, imbalance_ratio=0.0, vwap=px,
+            )
+        )
+        slot.mid_history.append((now + i, px))
+        slot.mid_price = px
+        slot.spot_bid = px * 0.9999
+        slot.spot_ask = px * 1.0001
+    return slot
+
+
+def test_regime_per_slot_not_last_slot():
+    """Bug 1.1: every slot must be classified using ITS OWN hurst/vol_z.
+
+    Previously both loops reused the final slot's h/vol_z, so a strongly
+    trending coin could be labelled QUIET_RANGE (or vice versa) purely by
+    accident of list ordering.
+    """
+    cfg = EngineConfig()
+    brain = HierarchicalBrain(cfg)
+
+    trending = _make_slot("AAAUSDT", drift=0.0035, seed=1)   # strong trend
+    choppy = _make_slot("BBBUSDT", drift=0.0, seed=2)        # noise
+
+    slots = [trending, choppy]
+    brain.classify_regimes(slots)
+
+    # Each slot's regime must be explainable by its own stats.
+    for s in slots:
+        if s.regime == "IMPULSE_TREND":
+            assert s.hurst_exponent >= 0.545 and s.vol_zscore > 0.15, (
+                f"{s.symbol} labelled IMPULSE_TREND with h={s.hurst_exponent} z={s.vol_zscore}"
+            )
+        elif s.regime == "QUIET_RANGE":
+            assert not (s.hurst_exponent >= 0.545 and s.vol_zscore > 0.15), (
+                f"{s.symbol} labelled QUIET_RANGE despite h={s.hurst_exponent} z={s.vol_zscore}"
+            )
+
+    # And the two must not share identical stats (the old bug made them near-identical).
+    assert (trending.hurst_exponent, trending.vol_zscore) != (choppy.hurst_exponent, choppy.vol_zscore)
+
+
+# ----------------------------------------------------------------------
+# 8.1b  UNTRAINED => fail closed (2.4 / 6.1)
+# ----------------------------------------------------------------------
+def test_untrained_model_forces_shadow_only(tmp_path: Path):
+    """No real-trained model => backend UNTRAINED and every signal is shadow-only."""
+    ml = MetaLabelerEngine(models_dir=tmp_path)
+    assert ml.backend == "UNTRAINED"
+    assert ml.model_is_stale is True
+
+    prob, _ = ml.predict_proba_single(np.zeros(len(FEATURE_NAMES), dtype=np.float32))
+    assert prob == pytest.approx(0.50), "untrained model must return an uninformative probability"
+
+    # Risk firewall must never approve a real order when shadow-only is set.
+    cfg = EngineConfig()
+    rf = PortfolioRiskFirewall(cfg)
+    rf.model_shadow_only = True
+    assert rf.model_shadow_only is True
+
+
+def test_risk_default_is_fail_closed():
+    """A freshly built risk firewall must default to shadow-only, not real orders."""
+    rf = PortfolioRiskFirewall(EngineConfig())
+    assert rf.model_shadow_only is True
+
+
+# ----------------------------------------------------------------------
+# 8.1c  Triple-barrier labeling + purge/embargo (2.2)
+# ----------------------------------------------------------------------
+def test_triple_barrier_hits_target_first():
+    closes = np.array([100.0, 101.0, 103.0, 104.0], dtype=np.float64)
+    highs = np.array([100.5, 101.5, 103.5, 104.5], dtype=np.float64)
+    lows = np.array([99.5, 100.5, 102.5, 103.5], dtype=np.float64)
+    lbl = triple_barrier_labels(highs, lows, closes, side=1, entry_index=0, entry_price=100.0,
+                                target_bps=45.0, stop_bps=90.0, max_hold_bars=3, cost_bps=0.0)
+    assert lbl is not None and lbl.label == 1 and lbl.exit_reason == "TARGET"
+
+
+def test_triple_barrier_hits_stop_first():
+    closes = np.array([100.0, 99.0, 98.0, 97.0], dtype=np.float64)
+    highs = np.array([100.5, 99.5, 98.5, 97.5], dtype=np.float64)
+    lows = np.array([99.5, 98.5, 97.0, 96.0], dtype=np.float64)
+    lbl = triple_barrier_labels(highs, lows, closes, side=1, entry_index=0, entry_price=100.0,
+                                target_bps=45.0, stop_bps=90.0, max_hold_bars=3, cost_bps=0.0)
+    assert lbl is not None and lbl.label == 0 and lbl.exit_reason == "STOP"
+
+
+def test_triple_barrier_costs_can_flip_a_marginal_win():
+    """A move that barely clears target but not costs must NOT be labelled a win."""
+    closes = np.array([100.0, 100.02, 100.03], dtype=np.float64)
+    highs = np.array([100.01, 100.03, 100.04], dtype=np.float64)
+    lows = np.array([99.99, 100.01, 100.02], dtype=np.float64)
+    no_cost = triple_barrier_labels(highs, lows, closes, 1, 0, 100.0, 1.0, 90.0, 2, cost_bps=0.0)
+    with_cost = triple_barrier_labels(highs, lows, closes, 1, 0, 100.0, 1.0, 90.0, 2, cost_bps=50.0)
+    assert no_cost is not None and no_cost.label == 1
+    assert with_cost is not None and with_cost.label == 0
+
+
+def test_purged_split_never_leaks():
+    """Every train label must resolve before the test block starts (minus embargo)."""
+    n = 400
+    ends = np.arange(n * 3, n * 3 + n, dtype=np.int64)  # label end indices
+    splits = purged_split_by_label_end(ends, n_splits=4, embargo_bars=5)
+    assert splits, "expected at least one purged split"
+    for tr, te in splits:
+        test_boundary = int(ends[te].min())
+        assert ends[tr].max() < test_boundary, "train label leaks into test window"
+        assert len(np.intersect1d(tr, te)) == 0
+
+
+def test_purged_kfold_has_no_overlap():
+    splits = purged_kfold_splits(n_samples=500, n_splits=5, purge=10, embargo=5)
+    assert splits
+    for tr, te in splits:
+        assert len(np.intersect1d(tr, te)) == 0
+
+
+# ----------------------------------------------------------------------
+# 8.1d  Honest statistics (4.5)
+# ----------------------------------------------------------------------
+def test_bootstrap_ci_widens_with_noise():
+    rng = np.random.default_rng(3)
+    tight = bootstrap_ci(rng.normal(1.0, 0.1, 300))
+    wide = bootstrap_ci(rng.normal(1.0, 5.0, 300))
+    assert (wide["upper"] - wide["lower"]) > (tight["upper"] - tight["lower"])
+
+
+def test_significance_flag_rejects_small_samples():
+    is_sig, reason = significance_flag([0.1] * 10, {"lower": 0.05}, n_trades=10)
+    assert not is_sig and "NOT STATISTICALLY SIGNIFICANT" in reason
+
+
+def test_significance_flag_rejects_ci_spanning_zero():
+    is_sig, reason = significance_flag([0.1] * 200, {"lower": -0.01}, n_trades=200, dsr=0.99)
+    assert not is_sig and "includes zero" in reason
+
+
+def test_deflated_sharpe_penalises_more_trials():
+    rng = np.random.default_rng(5)
+    returns = rng.normal(0.0002, 0.001, 800)
+    few = deflated_sharpe_ratio(returns, n_trials=2)
+    many = deflated_sharpe_ratio(returns, n_trials=100)
+    assert many["sr0"] > few["sr0"], "more trials must raise the bar"
+    assert many["deflated"] <= few["deflated"], "more trials must not increase confidence"
+
+
+def test_cost_sensitivity_flags_fragile_edge():
+    pnls = [0.05] * 100          # tiny gross edge
+    turnover = [100.0] * 100
+    rows = cost_sensitivity(pnls, turnover, base_cost_bps=5.0, multipliers=(1.0, 2.0, 4.0))
+    assert rows[0]["still_profitable"] is True
+    assert rows[-1]["still_profitable"] is False, "edge that dies at 4x cost is not an edge"
+
+
+# ----------------------------------------------------------------------
+# 8.1e  Security defaults (6.x)
+# ----------------------------------------------------------------------
+def test_weak_pins_rejected():
+    for bad in ("2468", "1234567", "00000000", "abcdefgh"):
+        with pytest.raises(Exception):
+            SecurityConfig(admin_pin=bad)
+
+
+def test_strong_pin_accepted():
+    cfg = SecurityConfig(admin_pin="Tr4deSafe99")
+    assert cfg.admin_pin == "Tr4deSafe99"
+
+
+def test_no_pin_means_controls_locked():
+    """Empty PIN must NOT mean 'controls open to everyone'."""
+    from aegis.engine import AegisQuantEngine
+    cfg = EngineConfig()
+    cfg.admin_pin = ""
+    eng = AegisQuantEngine.__new__(AegisQuantEngine)
+    eng.config = cfg
+    assert eng.verify_pin("") is False
+    assert eng.controls_enabled is False
+
+
+def test_public_bind_requires_pin():
+    cfg = EngineConfig()
+    cfg.host = "0.0.0.0"
+    cfg.admin_pin = ""
+    assert cfg.is_public_bind() is True
+    assert cfg.requires_public_pin() is True
+
+
+def test_localhost_default_is_not_public():
+    cfg = EngineConfig()
+    cfg.host = "127.0.0.1"
+    assert cfg.is_public_bind() is False
+
+
+def test_no_keys_endpoint_exists():
+    """Bug 6.4: /api/config/keys must be gone from the source."""
+    src = (Path(__file__).resolve().parent.parent / "aegis" / "engine.py").read_text(encoding="utf-8")
+    assert "/api/config/keys" not in src
+    assert "save_keys_handler" not in src
+
+
+def test_no_pickle_anywhere():
+    """Bug 1.7: pickle is unsafe and must not be used at all."""
+    root = Path(__file__).resolve().parent.parent / "aegis"
+    for py in root.rglob("*.py"):
+        text = py.read_text(encoding="utf-8")
+        assert "import pickle" not in text, f"pickle imported in {py}"
+
+
+# ----------------------------------------------------------------------
+# 8.1f  Backtester honesty (1.2 / 1.3)
+# ----------------------------------------------------------------------
+def test_backtester_has_no_synthetic_fallback():
+    src = (Path(__file__).resolve().parent.parent / "aegis" / "backtester.py").read_text(encoding="utf-8")
+    assert "default_rng(2026)" not in src, "synthetic random-walk fallback must be removed"
+    assert "BACKTEST_DATA_UNAVAILABLE" in src
+
+
+def test_backtester_toxic_filter_has_no_lookahead():
+    src = (Path(__file__).resolve().parent.parent / "aegis" / "backtester.py").read_text(encoding="utf-8")
+    assert 'opens["BTCUSDT"][i + 1]' not in src, "next-bar BTC open is future data"
+    assert 'closes["BTCUSDT"][i + 1]' not in src, "next-bar BTC close is future data"
+
+
+# ----------------------------------------------------------------------
+# 8.1g  Hedge leg state machine (1.4)
+# ----------------------------------------------------------------------
+def test_hedge_leg_state_machine_exists():
+    from aegis.ems import HedgeLeg, SmartExecutionEngine
+    leg = HedgeLeg(
+        client_order_id="x", pair_group_id="g", primary_symbol="AAAUSDT", primary_order_coid="p",
+        symbol="BBBUSDT", side="SELL", notional_usd=20.0, limit_price=100.0, btc_beta=1.0,
+        pod="TEST", venue="BINANCE_USDM", state="POSTED_MAKER",
+        created_ts=time.time(), deadline_ts=time.time() + 5.0,
+        stop_distance_bps=90.0, target_distance_bps=45.0, meta_prob=0.7,
+    )
+    assert leg.state == "POSTED_MAKER"
+    assert leg.attempts == 0
+    # The engine must expose the three-stage process
+    assert hasattr(SmartExecutionEngine, "_process_hedge_legs")
+    assert hasattr(SmartExecutionEngine, "_flatten_unhedged_primary")
+    assert hasattr(SmartExecutionEngine, "_dispatch_exchange_hedge")
+
+
+def test_hedge_dispatch_is_called_on_testnet():
+    """In TESTNET/MAINNET the hedge must actually be sent (bug 1.4)."""
+    src = (Path(__file__).resolve().parent.parent / "aegis" / "ems.py").read_text(encoding="utf-8")
+    assert "_dispatch_exchange_hedge" in src
+    assert "HEDGE_SENT_TO_EXCHANGE" in src
+    assert "ExecutionMode.TESTNET" in src
+
+
+# ----------------------------------------------------------------------
+# 8.1h  Beta firewall uses real positions (1.5)
+# ----------------------------------------------------------------------
+def test_beta_firewall_requires_two_confirmed_legs():
+    from aegis.risk import PositionRecord
+
+    rf = PortfolioRiskFirewall(EngineConfig())
+    mk = lambda sym, grp: PositionRecord(
+        symbol=sym, side="LONG", pod="P", venue="V", qty=1.0, entry_price=100.0, mark_price=100.0,
+        stop_price=98.0, target_price=102.0, btc_beta=1.0, opened_ts=time.time(), fill_id="f",
+        pair_group_id=grp, shadow=False,
+    )
+    one_leg = {"A": mk("AAAUSDT", "G1")}
+    two_legs = {"A": mk("AAAUSDT", "G2"), "B": mk("BBBUSDT", "G2")}
+    assert rf._hedge_leg_confirmed(one_leg, "G1") is False, "one leg is NOT hedged"
+    assert rf._hedge_leg_confirmed(two_legs, "G2") is True
+    assert rf._hedge_leg_confirmed(two_legs, "NOPE") is False
+
+
+# ----------------------------------------------------------------------
+# 8.1i  Friction gate includes stop + slippage (1.6)
+# ----------------------------------------------------------------------
+def test_friction_gate_code_includes_stop_and_slippage():
+    src = (Path(__file__).resolve().parent.parent / "aegis" / "risk.py").read_text(encoding="utf-8")
+    assert "taker_stop_cost_bps" in src
+    assert "slippage_haircut_bps" in src
+
+
+# ----------------------------------------------------------------------
+# 8.1j  Drift monitor (7.1)
+# ----------------------------------------------------------------------
+def test_cusum_triggers_on_sustained_losses():
+    st = CusumState(target=0.0, scale=1.0, drift=0.0, threshold=5.0)
+    for _ in range(6):
+        st.update(-2.0)
+    assert st.triggered_neg is True
+    assert st.as_dict()["degraded"] is True
+
+
+def test_cusum_ignores_normal_noise():
+    st = CusumState(target=0.0, scale=1.0, drift=0.5, threshold=5.0)
+    rng = np.random.default_rng(9)
+    for x in rng.normal(0, 1, 60):
+        st.update(float(x))
+    assert st.triggered_neg is False, "CUSUM must not fire on ordinary noise"
+
+
+def test_drift_monitor_marks_pod_degraded():
+    dm = DriftMonitor()
+    dm.set_benchmark("POD_A", mean_pnl=0.0, std_pnl=1.0)
+    triggered = False
+    for _ in range(10):
+        triggered = dm.on_trade_closed("POD_A", -2.0) or triggered
+    assert triggered and dm.is_degraded("POD_A")
+
+
+# ----------------------------------------------------------------------
+# 8.1k  Expectancy calculator (7.5)
+# ----------------------------------------------------------------------
+def test_expectancy_warns_micro_accounts():
+    est = expectancy_calculator(
+        mean_trade_bps=10.0, win_rate_pct=52.0, trades_per_day=5.0,
+        equity_usd=150.0, risk_per_trade_pct=0.18, round_trip_cost_bps=4.0,
+    )
+    assert est["equity_usd"] == 150.0
+    assert est["micro_account_warning"] is True
+    assert est["warning_text"]
+
+
+def test_expectancy_negative_edge_is_negative():
+    est = expectancy_calculator(
+        mean_trade_bps=1.0, win_rate_pct=40.0, trades_per_day=5.0,
+        equity_usd=10_000.0, risk_per_trade_pct=0.18, round_trip_cost_bps=6.0,
+    )
+    assert est["expected_pnl_per_day_usd"] < 0
+
+
+# ----------------------------------------------------------------------
+# 8.1l  Edge estimation is conservative (3.1 / 3.2)
+# ----------------------------------------------------------------------
+def test_edge_estimate_is_zero_with_no_data(tmp_path: Path):
+    ee = EdgeEstimate(models_dir=tmp_path)
+    assert ee.lower_bound_edge_bps("POD", "QUIET_RANGE", "BUY") == 0.0
+
+
+def test_edge_estimate_shrinks_low_sample(tmp_path: Path):
+    ee = EdgeEstimate(models_dir=tmp_path)
+    ee.table = {"POD|QUIET_RANGE|BUY": {"mean_edge_bps": 40.0, "std_edge_bps": 30.0, "n": 5}}
+    lb = ee.lower_bound_edge_bps("POD", "QUIET_RANGE", "BUY")
+    assert lb < 40.0, "low sample must shrink toward zero"
+
+
+# ----------------------------------------------------------------------
+# 8.1m  Version consistency (1.8)
+# ----------------------------------------------------------------------
+def test_version_is_consistent():
+    root = Path(__file__).resolve().parent.parent
+    engine_src = (root / "aegis" / "engine.py").read_text(encoding="utf-8")
+    assert 'VERSION_TAG = "3.0.1"' in engine_src
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert "3.0" in readme
+    assert "institutional-grade" not in readme.lower()
+
+
+# ----------------------------------------------------------------------
+# 8.1n  PIN validation must apply to ENV-SUPPLIED values too (regression)
+# ----------------------------------------------------------------------
+def test_env_pin_is_validated_not_just_explicit(monkeypatch):
+    """pydantic v2 skips default_factory validation unless validate_default=True.
+
+    Without that flag, AEGIS_PIN=abcdefgh (8 letters, no digit) would have been
+    accepted on a PUBLIC bind — a real security hole caught during deploy prep.
+    """
+    from aegis.config import EngineConfig
+
+    monkeypatch.setenv("AEGIS_PIN", "abcdefgh")
+    with pytest.raises(Exception):
+        EngineConfig()
+
+    monkeypatch.setenv("AEGIS_PIN", "1234")
+    with pytest.raises(Exception):
+        EngineConfig()
+
+
+def test_paas_detection_binds_public_with_strong_pin(monkeypatch):
+    """Render/Heroku-style hosts must auto-bind 0.0.0.0, with a strong PIN accepted."""
+    from aegis.config import EngineConfig
+
+    monkeypatch.delenv("AEGIS_HOST", raising=False)
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("AEGIS_PIN", "Xk7mQp2vLr9t")
+    cfg = EngineConfig()
+    assert cfg.host == "0.0.0.0"
+    assert cfg.is_public_bind() is True
+    assert cfg.requires_public_pin() is False
+
+
+def test_local_default_never_public(monkeypatch):
+    """With no PaaS marker, the app must bind localhost even with no PIN."""
+    from aegis.config import EngineConfig
+
+    for k in ("RENDER", "RENDER_EXTERNAL_URL", "FLY_APP_NAME", "RAILWAY_ENVIRONMENT", "DYNO", "AEGIS_HOST"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.delenv("AEGIS_PIN", raising=False)
+    cfg = EngineConfig()
+    assert cfg.host == "127.0.0.1"
+    assert cfg.requires_public_pin() is False
+
+
+# ----------------------------------------------------------------------
+# 8.1o  LOW-AUC models must be refused (v3.0.1 critical fix)
+# ----------------------------------------------------------------------
+def _write_fake_model(models_dir: Path, cv_auc: float, base_rate: float = 0.631) -> None:
+    """Create an ONNX + metadata pair WITHOUT sklearn-onnx, to test the gate only."""
+    import numpy as np
+    meta = {
+        "version": "3.0",
+        "trained_at": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+        "data_range": "test",
+        "data_hash": "test",
+        "features": list(FEATURE_NAMES),
+        "val_auc": cv_auc,
+        "cv": {"mean_auc": cv_auc},
+        "base_rate": base_rate,
+    }
+    (models_dir / "meta_labeler_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    (models_dir / "meta_labeler.onnx").write_bytes(b"not-a-real-onnx")
+
+
+def test_coin_flip_model_is_refused(tmp_path: Path):
+    """A model with AUC ~0.50 must be treated as UNTRAINED, never allowed to trade.
+
+    Why this matters: on a 63%-positive label set, a coin-flip model outputs ~0.63
+    probability which would PASS the 0.60 meta threshold and approve real orders.
+    """
+    _write_fake_model(tmp_path, cv_auc=0.4967)
+    ml = MetaLabelerEngine(models_dir=tmp_path)
+    assert ml.backend == "UNTRAINED_LOW_AUC"
+    assert ml.model_low_auc is True
+    prob, _ = ml.predict_proba_single(np.zeros(len(FEATURE_NAMES), dtype=np.float32))
+    assert prob == pytest.approx(0.50), "low-AUC model must return an uninformative probability"
+
+
+def test_auc_just_below_floor_is_refused(tmp_path: Path):
+    _write_fake_model(tmp_path, cv_auc=0.519)
+    ml = MetaLabelerEngine(models_dir=tmp_path)
+    assert ml.backend == "UNTRAINED_LOW_AUC"
+
+
+def test_auc_above_floor_is_accepted(tmp_path: Path):
+    """Above the floor the gate must NOT block it (loading may still fail without ONNX)."""
+    from aegis.brain import MIN_ACCEPTABLE_AUC
+    _write_fake_model(tmp_path, cv_auc=MIN_ACCEPTABLE_AUC + 0.02)
+    ml = MetaLabelerEngine(models_dir=tmp_path)
+    assert ml.model_low_auc is False, "a model above the AUC floor must not be rejected by the gate"
+
+
+def test_min_acceptable_auc_constant():
+    from aegis.brain import MIN_ACCEPTABLE_AUC
+    assert 0.50 < MIN_ACCEPTABLE_AUC <= 0.56

@@ -1,23 +1,14 @@
 @echo off
-echo ============================================================
-echo  AEGIS-QUANT v2.0 - Windows Setup ^& Live Cockpit Launcher
-echo ============================================================
+REM AEGIS-QUANT v3.0 launcher
+cd /d "%~dp0"
 
-if not exist ".venv" (
-    echo [1/3] Creating local Python virtual environment ^(.venv^)...
-    python -m venv .venv
+if not exist "models\meta_labeler_meta.json" (
+  echo ======================================================================
+  echo  WARNING: no trained model found.
+  echo  The bot will run SHADOW-ONLY ^(no real orders^) until you run:
+  echo      python train_meta.py --months 6
+  echo ======================================================================
 )
 
-call .venv\Scripts\activate
-echo [2/3] Installing / verifying dependencies...
-pip install -q --upgrade pip
-pip install -q -r requirements.txt
-
-if not exist ".env" (
-    copy .env.example .env >nul
-    echo Created .env from template ^(default mode: PAPER_LIVE - Zero Real-Money Risk^).
-)
-
-echo [3/3] Starting AEGIS-QUANT Engine + Sentinel Watchdog on http://localhost:8080 ...
 python run_cockpit.py
 pause

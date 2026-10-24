@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import os
 import json
 import subprocess
 import sys
@@ -17,18 +18,65 @@ from aegis.brain import HierarchicalBrain
 from aegis.config import BASE_DIR, EngineConfig, ExecutionMode, JOURNAL_DIR, UI_DIR
 from aegis.ems import SmartExecutionEngine
 from aegis.journal import ConflatingMemoryRing, EventJournal, MarketStateSlot
+from aegis.monitor import DriftMonitor, MarketDataRecorder, expectancy_calculator
 from aegis.risk import PortfolioRiskFirewall
 from aegis.sensory import SensoryCortex
 from aegis.telemetry import MarkoutAndShadowTelemetry
 
-VERSION_TAG = "2.9"
+VERSION_TAG = "3.0.1"
+
+
+class PinRateLimiter:
+    """v3.0 (6.3): rate limiting + lockout on PIN attempts."""
+
+    def __init__(self, max_attempts: int = 5, window_sec: int = 300, lockout_sec: int = 300) -> None:
+        self.max_attempts = max_attempts
+        self.window_sec = window_sec
+        self.lockout_sec = lockout_sec
+        self._attempts: Deque[float] = deque(maxlen=64)
+        self._locked_until: float = 0.0
+
+    def is_locked(self) -> bool:
+        return time.time() < self._locked_until
+
+    def retry_after_sec(self) -> int:
+        return max(0, int(self._locked_until - time.time()))
+
+    def record_failure(self) -> None:
+        now = time.time()
+        self._attempts.append(now)
+        recent = [t for t in self._attempts if now - t <= self.window_sec]
+        if len(recent) >= self.max_attempts:
+            self._locked_until = now + self.lockout_sec
+
+    def reset(self) -> None:
+        self._attempts.clear()
+        self._locked_until = 0.0
+
+
+class RequestRateLimiter:
+    """Simple sliding-window per-IP limiter for the whole API surface."""
+
+    def __init__(self, per_minute: int = 60) -> None:
+        self.per_minute = per_minute
+        self._hits: Dict[str, Deque[float]] = {}
+
+    def allow(self, ip: str) -> bool:
+        now = time.time()
+        dq = self._hits.setdefault(ip, deque(maxlen=self.per_minute + 5))
+        while dq and now - dq[0] > 60.0:
+            dq.popleft()
+        if len(dq) >= self.per_minute:
+            return False
+        dq.append(now)
+        return True
 
 
 class AegisQuantEngine:
     """
     Master Event-Sourced Orchestrator uniting all 7 Institutional Pillars
     inside a single zero-GC-spike async process + independent Sentinel OS daemon.
-    Cloud 24/7 Ready (v2.5): Instant non-blocking boot, PIN guard, Gzip WS, & Checkpoint Sync.
+    Cloud 24/7 Ready (v3.0): fail-closed model gate, PIN lockout, restricted CORS, Gzip WS, checkpoint sync.
     """
 
     def __init__(self, config: Optional[EngineConfig] = None) -> None:
@@ -48,6 +96,8 @@ class AegisQuantEngine:
             on_fill_callback=lambda ev: self.telemetry.on_fill_event(ev, self.brain.pod_shadow_mode),
             ring=self.ring,
         )
+        # v3.0 (7.1): feed every closed trade into the CUSUM monitor; auto-quarantine degraded pods.
+        self.ems.on_close_callback = self._on_trade_closed
         self.sensory = SensoryCortex(
             self.config,
             self.ring,
@@ -55,6 +105,13 @@ class AegisQuantEngine:
             on_book_tick=self._on_hot_market_tick,
         )
         self.backtester = WalkForwardBacktester(meta_labeler=self.brain.meta_labeler)
+        # v3.0: live-vs-backtest drift monitor (7.1) + real microstructure recorder (7.2)
+        self.drift_monitor = DriftMonitor(backtest_stats_path=self.config.data_dir / "backtest_stats.json")
+        self.recorder = MarketDataRecorder(
+            out_dir=self.config.data_dir / "recordings",
+            enabled=os.getenv("AEGIS_RECORD_DATA", "0") == "1",
+        )
+        self._last_record_ts: float = 0.0
 
         self.stop_event = asyncio.Event()
         self.ws_clients: Set[web.WebSocketResponse] = set()
@@ -68,10 +125,15 @@ class AegisQuantEngine:
         self.started_ts: float = time.time()
 
     def verify_pin(self, provided_pin: str) -> bool:
+        """v3.0 (6.1): no PIN configured => controls are LOCKED (fail-closed), never open."""
         expected = (self.config.admin_pin or "").strip()
         if not expected:
-            return True
+            return False
         return hmac.compare_digest(expected.encode("utf-8"), (provided_pin or "").strip().encode("utf-8"))
+
+    @property
+    def controls_enabled(self) -> bool:
+        return bool((self.config.admin_pin or "").strip())
 
     def export_state_bundle(self) -> Dict[str, Any]:
         return {
@@ -151,6 +213,19 @@ class AegisQuantEngine:
         btc_mid = btc_slot.mid_price if btc_slot else 0.0
         self.ems.on_market_tick(slot, btc_mid)
 
+    def _on_trade_closed(self, close_record: Dict[str, Any]) -> None:
+        """v3.0 (7.1): CUSUM drift check. Degraded pod => shadow-only (no real orders)."""
+        pod = str(close_record.get("pod", "UNKNOWN"))
+        pnl = float(close_record.get("net_pnl_usd", 0.0) or 0.0)
+        if self.drift_monitor.on_trade_closed(pod, pnl):
+            if pod in self.brain.pod_shadow_mode:
+                self.brain.pod_shadow_mode[pod] = True
+            self.journal.append(
+                "POD_AUTO_SHADOW_DRIFT",
+                pod,
+                {"reason": "CUSUM_EXPECTANCY_BELOW_BACKTEST_CI", "cusum": self.drift_monitor.summary().get(pod, {})},
+            )
+
     @property
     def current_equity_usd(self) -> float:
         exp = self.risk.compute_portfolio_exposures(self.ems.positions, self.config.risk.initial_equity_usd)
@@ -160,8 +235,16 @@ class AegisQuantEngine:
         # 0. Restore prior cloud/local paper trading state if available
         await self.load_cloud_checkpoint_on_boot()
 
+        # v3.0 (2.4): fail-closed BEFORE anything can trade.
+        ts = self._training_state()
+        self.risk.model_shadow_only = bool(ts["shadow_only"])
+        if self.risk.model_shadow_only:
+            self.journal.append("FAIL_CLOSED_SHADOW_ONLY", "SYSTEM", {"reason": ts["warning"] or "UNTRAINED_MODEL"})
+
         # 1. Boot Sensory Cortex + Cross-Exchange WebSocket Mesh (Pillar 1)
         await self.sensory.start(self.stop_event)
+        # v3.0 (1.4): give the EMS live connectors so hedge legs are really sent on TESTNET/MAINNET
+        self.ems.set_connectors(binance=self.sensory.binance, bybit=self.sensory.bybit)
 
         # 2. Write fresh heartbeat & start loops immediately so live trading never waits on historical backtest
         self.config.killswitch_path.unlink(missing_ok=True)
@@ -326,6 +409,24 @@ class AegisQuantEngine:
                     for ws in dead:
                         self.ws_clients.discard(ws)
 
+            # v3.0 (7.2): record real microstructure snapshots for future training
+            if self.recorder.enabled and (now - self._last_record_ts) >= 2.0:
+                self._last_record_ts = now
+                self.recorder.record([
+                    {
+                        "s": s_.symbol,
+                        "mid": round(s_.mid_price, 8),
+                        "bid": round(s_.spot_bid, 8),
+                        "ask": round(s_.spot_ask, 8),
+                        "spr": round(s_.spread_bps, 4),
+                        "ofi": round(s_.ofi_z, 4),
+                        "cvd": round(s_.cvd_divergence, 4),
+                        "oi": round(s_.oi_delta_pct, 4),
+                        "fund": round(s_.funding_apr_pct, 4),
+                    }
+                    for s_ in (self.ring.slots[sym] for sym in (self.sensory.universe or [])[:20] if sym in self.ring.slots)
+                ])
+
             if tick_idx % 10 == 0:
                 exp = self.risk.compute_portfolio_exposures(self.ems.positions, eq)
                 self.journal.record_risk_snapshot(
@@ -345,6 +446,71 @@ class AegisQuantEngine:
             # Auto-checkpoint state every 20s
             if tick_idx % 40 == 0:
                 await self.save_cloud_checkpoint()
+
+    def _training_state(self) -> Dict[str, Any]:
+        """v3.0 (2.4): explicit, visible model status. UNTRAINED => shadow-only."""
+        ml = self.brain.meta_labeler
+        trained = ml.backend == "ONNX_RUNTIME_CPP"
+        stale = bool(ml.model_is_stale)
+        low_auc = bool(getattr(ml, "model_low_auc", False))
+        cv_auc = float(getattr(ml, "model_cv_auc", 0.0) or 0.0)
+        shadow_only = (not trained) or stale
+        msg = ""
+        if low_auc:
+            msg = (
+                f"MODEL HAS NO EDGE (CV AUC {cv_auc:.3f} < 0.52) — running SHADOW-ONLY. "
+                "A near-coin-flip model would pass the probability gate on base rate alone. "
+                "Do NOT trade this. Collect better data and retrain."
+            )
+        elif not trained:
+            msg = "NO REAL-TRAINED MODEL — running SHADOW-ONLY (no real orders). Run train_meta.py."
+        elif stale:
+            msg = "MODEL IS STALE — running SHADOW-ONLY. Re-run train_meta.py."
+        return {
+            "backend": ml.backend,
+            "trained": trained,
+            "stale": stale,
+            "low_auc": low_auc,
+            "cv_auc": cv_auc,
+            "min_acceptable_auc": 0.52,
+            "shadow_only": shadow_only,
+            "warning": msg,
+            "validation_auc": ml.validation_auc,
+            "data_range": ml.model_data_range,
+            "data_hash": ml.model_data_hash,
+            "trained_at": ml.model_trained_at,
+        }
+
+    def _expectancy(self) -> Dict[str, Any]:
+        """v3.0 (7.5): expected $/day for THIS capital, after real costs."""
+        trades = list(self.ems.closed_trades)
+        bt = {}
+        if self.cached_backtest:
+            bt = (self.cached_backtest.get("honest_stats") or {})
+        if trades:
+            pnls = [float(t.get("net_pnl_usd", 0.0)) for t in trades]
+            notional = [abs(float(t.get("notional_usd", 0.0) or 0.0)) for t in trades]
+            mean_bps = sum(
+                (p / max(n, 1e-9)) * 10_000.0 for p, n in zip(pnls, notional)
+            ) / max(len(pnls), 1)
+            wins = sum(1 for x in pnls if x > 0)
+            win_rate = wins / max(len(pnls), 1) * 100.0
+            elapsed_h = max((time.time() - self.started_ts) / 3600.0, 1e-6)
+            tpd = len(trades) / elapsed_h * 24.0
+        else:
+            mean_bps, win_rate, tpd = 0.0, 0.0, 0.0
+        est = expectancy_calculator(
+            mean_trade_bps=mean_bps,
+            win_rate_pct=win_rate,
+            trades_per_day=min(tpd, 50.0),
+            equity_usd=self.current_equity_usd,
+            risk_per_trade_pct=self.config.risk.max_single_position_pct,
+            round_trip_cost_bps=2.0 * self.config.ems.maker_fee_bps + 2.0,
+        )
+        est["sample_trades"] = len(trades)
+        est["statistically_significant"] = bool(bt.get("is_statistically_significant", False))
+        est["backtest_verdict"] = bt.get("significance_verdict", "no backtest run yet")
+        return est
 
     def build_cockpit_snapshot(self) -> Dict[str, Any]:
         eq = self.current_equity_usd
@@ -455,18 +621,45 @@ class AegisQuantEngine:
                 "gross_leverage": exp["gross_leverage"],
                 "net_btc_beta_pct": round(exp["net_btc_beta_pct"] * 100.0, 2),
                 "max_net_btc_beta_pct": round(self.config.risk.max_net_btc_beta_pct * 100.0, 1),
+                "shadow_positions": exp.get("shadow_positions", 0),
+                "shadow_gross_notional_usd": exp.get("shadow_gross_notional_usd", 0.0),
+                "shadow_net_btc_beta_pct": round(exp.get("shadow_net_btc_beta_pct", 0.0) * 100.0, 3),
+                "shadow_unrealized_pnl_usd": exp.get("shadow_unrealized_pnl_usd", 0.0),
                 "drawdown_24h_pct": round(dd_pct, 3),
                 "max_daily_drawdown_pct": round(self.config.risk.max_daily_drawdown_pct * 100.0, 1),
                 "equity_curve": list(self.equity_history)[-120:],
             },
             "execution_stats": {
                 "maker_fills": self.ems.total_maker_fills,
+                "shadow_fills": self.ems.shadow_fills,
                 "taker_fills": self.ems.total_taker_fills,
                 "maker_ratio_pct": round(maker_ratio, 1),
                 "fees_paid_usd": round(self.ems.fees_paid_usd, 2),
                 "maker_fee_saved_usd": round(self.ems.maker_fee_saved_usd, 2),
                 "toxic_cancels_count": self.ems.toxic_cancels_count,
                 "toxic_adverse_saved_usd": round(self.ems.toxic_adverse_saved_usd, 2),
+            },
+            "training_state": self._training_state(),
+            "drift": {
+                "pods": self.drift_monitor.summary(),
+                "degraded_pods": list(self.drift_monitor.degraded_pods),
+            },
+            "expectancy": self._expectancy(),
+            "hedge_legs": [
+                {
+                    "symbol": h.symbol,
+                    "state": h.state,
+                    "notional_usd": round(h.notional_usd, 2),
+                    "attempts": h.attempts,
+                    "liquidity": h.liquidity,
+                    "age_sec": round(time.time() - h.created_ts, 1),
+                }
+                for h in list(self.ems.hedge_legs.values())[-10:]
+            ],
+            "execution_quality": {
+                "leg_flattens": self.ems.leg_flatten_count,
+                "hedge_taker_fallbacks": sum(1 for h in self.ems.hedge_legs.values() if h.attempts > 0),
+                "measured_cost_bps": self.ems.measured_cost_bps(),
             },
             "brain": {
                 "global_regime": self.brain.global_regime,
@@ -498,27 +691,75 @@ class AegisQuantEngine:
 
 
 def create_web_app(engine: AegisQuantEngine) -> web.Application:
+    pin_limiter = PinRateLimiter(
+        max_attempts=engine.config.security.pin_lockout_attempts,
+        window_sec=engine.config.security.pin_lockout_window_sec,
+    )
+    req_limiter = RequestRateLimiter(per_minute=engine.config.security.rate_limit_requests_per_min)
+
+    def _allowed_origins() -> List[str]:
+        raw = engine.config.security.cors_allowed_origins_csv or engine.config.security.cors_allowed_origin
+        return [o.strip() for o in raw.split(",") if o.strip()]
+
     @web.middleware
-    async def cors_and_host_middleware(request: web.Request, handler):
+    async def security_middleware(request: web.Request, handler):
+        # --- Rate limiting (6.3) ---
+        ip = (request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or request.remote or "unknown")
+        if request.path.startswith("/api/") and not req_limiter.allow(ip):
+            return web.json_response(
+                {"ok": False, "error": "RATE_LIMITED", "message": "Too many requests."},
+                status=429, headers={"Retry-After": "60"},
+            )
+
+        # --- CORS restricted to same origin or explicit allowlist (6.2) ---
+        origin = request.headers.get("Origin", "")
+        allowed = _allowed_origins()
+        same_origin = bool(origin) and origin == f"{request.scheme}://{request.host}"
+        cors_ok = bool(origin) and (same_origin or origin in allowed)
+
         if request.method == "OPTIONS":
             resp = web.Response(status=204)
         else:
             resp = await handler(request)
-        resp.headers["Access-Control-Allow-Origin"] = "*"
-        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Aegis-Pin"
+
+        if cors_ok:
+            resp.headers["Access-Control-Allow-Origin"] = origin
+            resp.headers["Vary"] = "Origin"
+            resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Aegis-Pin"
+            resp.headers["Access-Control-Max-Age"] = "600"
+
+        # --- Security headers (6.3) ---
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+        resp.headers["Cache-Control"] = "no-store"
         return resp
 
     def check_pin_or_reject(request: web.Request) -> Optional[web.Response]:
+        """v3.0 (6.3): PIN lockout after repeated failures."""
+        if pin_limiter.is_locked():
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "PIN_LOCKED_OUT",
+                    "message": f"Too many failed PIN attempts. Retry in {pin_limiter.retry_after_sec()}s.",
+                },
+                status=429,
+                headers={"Retry-After": str(pin_limiter.retry_after_sec())},
+            )
         pin = request.headers.get("X-Aegis-Pin", "")
         if not engine.verify_pin(pin):
+            pin_limiter.record_failure()
             return web.json_response(
                 {"ok": False, "error": "INVALID_OPERATOR_PIN", "message": "Valid Operator PIN required."},
                 status=401,
             )
+        pin_limiter.reset()
         return None
 
-    app = web.Application(middlewares=[cors_and_host_middleware])
+    app = web.Application(middlewares=[security_middleware])
 
     async def index_handler(_request: web.Request) -> web.Response:
         html_file = UI_DIR / "index.html"
@@ -538,10 +779,20 @@ def create_web_app(engine: AegisQuantEngine) -> web.Application:
         )
 
     async def auth_verify_handler(request: web.Request) -> web.Response:
+        if pin_limiter.is_locked():
+            return web.json_response(
+                {"ok": False, "error": "PIN_LOCKED_OUT", "retry_after_sec": pin_limiter.retry_after_sec()},
+                status=429,
+            )
         body = await request.json() if request.can_read_body else {}
         pin = str(body.get("pin", "") or request.headers.get("X-Aegis-Pin", ""))
         if not engine.verify_pin(pin):
-            return web.json_response({"ok": False, "error": "INVALID_PIN"}, status=401)
+            pin_limiter.record_failure()
+            return web.json_response(
+                {"ok": False, "error": "INVALID_PIN", "attempts_left": max(0, pin_limiter.max_attempts - len(pin_limiter._attempts))},
+                status=401,
+            )
+        pin_limiter.reset()
         return web.json_response({"ok": True})
 
     async def state_handler(_request: web.Request) -> web.Response:
@@ -702,62 +953,6 @@ def create_web_app(engine: AegisQuantEngine) -> web.Application:
         res = engine.backtester.verify_journal_replay(engine.journal.active_log_path)
         return web.json_response(res)
 
-    async def save_keys_handler(request: web.Request) -> web.Response:
-        denied = check_pin_or_reject(request)
-        if denied:
-            return denied
-        body = await request.json()
-        mode_str = body.get("mode")
-        if mode_str in ("PAPER_LIVE", "TESTNET", "MAINNET"):
-            engine.config.mode = ExecutionMode(mode_str)
-        for field_name in (
-            "binance_api_key",
-            "binance_api_secret",
-            "bybit_api_key",
-            "bybit_api_secret",
-            "sentinel_binance_key",
-            "sentinel_binance_secret",
-            "sentinel_bybit_key",
-            "sentinel_bybit_secret",
-            "upstash_redis_url",
-            "upstash_redis_token",
-        ):
-            val = body.get(field_name)
-            if isinstance(val, str) and val.strip():
-                if field_name.startswith("upstash_"):
-                    setattr(engine.config, field_name, val.strip())
-                else:
-                    setattr(engine.config.credentials, field_name, val.strip())
-
-        # Persist to local .env safely with chmod 600 permissions
-        env_lines = [
-            f"AEGIS_MODE={engine.config.mode.value}",
-            f"BINANCE_API_KEY={engine.config.credentials.binance_api_key}",
-            f"BINANCE_API_SECRET={engine.config.credentials.binance_api_secret}",
-            f"BYBIT_API_KEY={engine.config.credentials.bybit_api_key}",
-            f"BYBIT_API_SECRET={engine.config.credentials.bybit_api_secret}",
-            f"SENTINEL_BINANCE_KEY={engine.config.credentials.sentinel_binance_key}",
-            f"SENTINEL_BINANCE_SECRET={engine.config.credentials.sentinel_binance_secret}",
-            f"SENTINEL_BYBIT_KEY={engine.config.credentials.sentinel_bybit_key}",
-            f"SENTINEL_BYBIT_SECRET={engine.config.credentials.sentinel_bybit_secret}",
-            f"UPSTASH_REDIS_REST_URL={engine.config.upstash_redis_url}",
-            f"UPSTASH_REDIS_REST_TOKEN={engine.config.upstash_redis_token}",
-        ]
-        env_file = BASE_DIR / ".env"
-        env_file.write_text("\n".join(env_lines) + "\n", encoding="utf-8")
-        try:
-            env_file.chmod(0o600)
-        except Exception:
-            pass
-        await engine.save_cloud_checkpoint()
-        return web.json_response(
-            {
-                "ok": True,
-                "mode": engine.config.mode.value,
-                "credentials_masked": engine.config.credentials.masked_summary(),
-            }
-        )
-
     async def set_capital_handler(request: web.Request) -> web.Response:
         denied = check_pin_or_reject(request)
         if denied:
@@ -797,9 +992,15 @@ def create_web_app(engine: AegisQuantEngine) -> web.Application:
     app.router.add_get("/api/backtest/run", backtest_handler)
     app.router.add_post("/api/backtest/run", backtest_handler)
     app.router.add_get("/api/journal/verify", verify_journal_handler)
-    app.router.add_post("/api/config/keys", save_keys_handler)
 
     async def on_startup(_app: web.Application) -> None:
+        # v3.0 (6.1): REFUSE to serve a public bind without a strong PIN.
+        if engine.config.is_public_bind() and not engine.controls_enabled:
+            raise RuntimeError(
+                "SECURITY: refusing to start on a public bind (0.0.0.0) without AEGIS_PIN.\n"
+                "Set AEGIS_PIN to 8+ chars containing a letter and a digit, "
+                "or bind to 127.0.0.1 for local-only use."
+            )
         # Non-blocking background start so HTTP port opens in <0.2s for Cloud Health Checks!
         engine._boot_task = asyncio.create_task(engine.start_background_services())
 

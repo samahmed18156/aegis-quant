@@ -12,6 +12,14 @@ from sklearn.ensemble import GradientBoostingClassifier
 from aegis.brain import MetaLabelerEngine
 from aegis.config import DATA_DIR
 from aegis.journal import EventJournal
+from aegis.stats import (
+    bootstrap_ci,
+    cost_sensitivity,
+    deflated_sharpe_ratio,
+    purged_kfold_splits,
+    random_entry_benchmark,
+    significance_flag,
+)
 
 BASKET_SYMBOLS = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT",
@@ -108,25 +116,27 @@ class WalkForwardBacktester:
 
             await asyncio.gather(*[_fetch(s) for s in BASKET_SYMBOLS])
 
+        # v3.0 (bug 1.3): NO silent synthetic random-walk data. Fail loudly.
+        # A backtest on generated noise is worse than no backtest: it manufactures fake confidence.
         if not series:
-            rng = np.random.default_rng(2026)
-            base_ts = 1_792_000_000_000.0
-            for idx, sym in enumerate(BASKET_SYMBOLS):
-                px = 80000.0 / ((idx + 1) ** 2.2)
-                rows = []
-                for step in range(limit):
-                    shock = rng.normal(0.0001, 0.0045)
-                    o = px
-                    c = max(0.01, px * math.exp(shock))
-                    h = max(o, c) * (1.0 + abs(rng.normal(0, 0.0018)))
-                    l = min(o, c) * (1.0 - abs(rng.normal(0, 0.0018)))
-                    qv = 4_000_000.0 * (1.0 + abs(shock) * 180.0)
-                    tb = qv * float(np.clip(0.5 + shock * 22.0 + rng.normal(0, 0.08), 0.15, 0.85))
-                    rows.append([base_ts + step * 900_000.0, o, h, l, c, qv, tb])
-                    px = c
-                series[sym] = rows
+            raise RuntimeError(
+                "BACKTEST_DATA_UNAVAILABLE: could not download real klines from Binance for any symbol.\n"
+                "Refusing to fabricate synthetic (random-walk) data — results would be meaningless.\n"
+                "Fix: check your internet connection, or pre-download data with train_meta.py "
+                "(which supports caching and Bybit fallback)."
+            )
+        partial = [s for s in BASKET_SYMBOLS if s not in series]
+        if partial:
+            raise RuntimeError(
+                f"BACKTEST_DATA_INCOMPLETE: missing real klines for {partial}. "
+                "Refusing to run on a partial universe (cross-sectional signals would be biased)."
+            )
 
-        CACHE_FILE.write_text(json.dumps({"interval": interval, "series": series}), encoding="utf-8")
+        # Only REAL downloaded data is ever cached, and it is tagged as such.
+        CACHE_FILE.write_text(
+            json.dumps({"interval": interval, "source": "binance_vision_real", "series": series}),
+            encoding="utf-8",
+        )
         return series
 
     @staticmethod
@@ -282,6 +292,7 @@ class WalkForwardBacktester:
         aegis_fees = 0.0
         naive_fees = 0.0
         aegis_trades: List[float] = []
+        aegis_turnover: List[float] = []
         naive_trades: List[float] = []
         toxic_avoided = 0
         regime_pnl: Dict[str, float] = {
@@ -353,6 +364,7 @@ class WalkForwardBacktester:
                     aegis_fees += exit_fee
                     aegis_eq += pnl
                     aegis_trades.append(pnl)
+                    aegis_turnover.append(float(p["notional"]))
                     regime_pnl[p["regime"]] = float(regime_pnl.get(p["regime"], 0.0) + pnl)
                     del aegis_pos[s]
 
@@ -364,16 +376,30 @@ class WalkForwardBacktester:
                 if prob < meta_threshold:
                     continue
 
-                # Passive Maker Peg at +/-3 bps inside next bar; Toxic-Flow Shield cancels if violent opposing impulse hits first
+                # v3.0 (4.3) CONSERVATIVE FILL MODEL: a passive limit fills only if price trades
+                # THROUGH it by a margin (not merely touches). Touch-fills systematically overstate
+                # maker fill rates and hide adverse selection.
                 limit_entry = closes[s][i] * (0.9997 if side == 1 else 1.0003)
-                passive_touched = (side == 1 and lows[s][i + 1] <= limit_entry) or (
-                    side == -1 and highs[s][i + 1] >= limit_entry
+                fill_margin = limit_entry * 0.00005  # require 0.5 bps of penetration
+                passive_touched = (side == 1 and lows[s][i + 1] <= (limit_entry - fill_margin)) or (
+                    side == -1 and highs[s][i + 1] >= (limit_entry + fill_margin)
                 )
                 if not passive_touched:
                     continue
+                # Adverse-selection haircut: if the bar closed back against our entry, we still got
+                # filled but at a slightly worse effective price (we were the one picked off).
+                adverse_close = (side == 1 and closes[s][i + 1] < limit_entry) or (
+                    side == -1 and closes[s][i + 1] > limit_entry
+                )
+                if adverse_close:
+                    limit_entry = limit_entry * (1.0 - 0.00008 * side)  # ~0.8 bps haircut
 
-                btc_shock_bps = side * ((closes["BTCUSDT"][i + 1] - opens["BTCUSDT"][i + 1]) / opens["BTCUSDT"][i + 1]) * 10_000.0
-                if btc_shock_bps < -32.0:
+                # v3.0 (bug 1.2): NO LOOKAHEAD. The toxic-flow filter may only use information
+                # available AT ENTRY (bar i is complete when we decide). Previously this used the
+                # full next-bar BTC open->close, which is future data and inflated results.
+                btc_bar_bps = side * ((closes["BTCUSDT"][i] - opens["BTCUSDT"][i]) / max(opens["BTCUSDT"][i], 1e-9)) * 10_000.0
+                btc_prev_bps = side * ((closes["BTCUSDT"][i] - closes["BTCUSDT"][i - 1]) / max(closes["BTCUSDT"][i - 1], 1e-9)) * 10_000.0
+                if btc_bar_bps < -32.0 or btc_prev_bps < -45.0:
                     toxic_avoided += 1
                     continue
 
@@ -395,6 +421,23 @@ class WalkForwardBacktester:
             bench_curve.append(round(float(bench_eq), 2))
             bar_labels.append(timestamps[i])
 
+        # ------------------------------------------------------------------
+        # v3.0 (4.5) HONEST STATISTICS — assume the strategy is noise until proven otherwise
+        # ------------------------------------------------------------------
+        aegis_summary = self._summarize_curve(aegis_curve, aegis_trades, aegis_fees, bars_per_year)
+        ci = bootstrap_ci(aegis_trades)
+        dsr = deflated_sharpe_ratio(aegis_trades, n_trials=12)
+        cost_sens = cost_sensitivity(
+            aegis_trades,
+            turnover_per_trade=aegis_turnover,
+            base_cost_bps=2.0 * maker_fee_bps,   # round-trip maker
+        )
+        is_sig, sig_reason = significance_flag(
+            aegis_trades, ci, n_trades=len(aegis_trades), dsr=dsr["deflated"]
+        )
+        ret_matrix = np.column_stack([np.diff(np.log(np.maximum(closes[s], 1e-9))) for s in syms])
+        rand_bench = random_entry_benchmark(ret_matrix, n_trades=max(20, len(aegis_trades)), hold_bars=hold_bars)
+
         return {
             "meta": {
                 "symbols": syms,
@@ -407,8 +450,19 @@ class WalkForwardBacktester:
                 "taker_fee_bps": taker_fee_bps,
                 "meta_threshold": meta_threshold,
                 "onnx_backend": self.meta_labeler.backend,
+                "data_source": "binance_vision_real_klines",
+                "lookahead_free": True,
+                "fill_model": "penetration_required_plus_adverse_selection_haircut",
             },
-            "aegis_stats": self._summarize_curve(aegis_curve, aegis_trades, aegis_fees, bars_per_year),
+            "aegis_stats": aegis_summary,
+            "honest_stats": {
+                "bootstrap_ci_95": ci,
+                "deflated_sharpe": dsr,
+                "cost_sensitivity": cost_sens,
+                "random_entry_benchmark": rand_bench,
+                "is_statistically_significant": is_sig,
+                "significance_verdict": sig_reason,
+            },
             "naive_stats": self._summarize_curve(naive_curve, naive_trades, naive_fees, bars_per_year),
             "benchmark_final_usd": round(bench_curve[-1], 2) if bench_curve else initial_capital,
             "benchmark_return_pct": round(((bench_curve[-1] / initial_capital) - 1.0) * 100.0, 2) if bench_curve else 0.0,

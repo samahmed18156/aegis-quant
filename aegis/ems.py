@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
 from collections import deque
@@ -44,9 +45,39 @@ class SmartOrder:
     cancel_reason: str = ""
 
 
+@dataclass
+class HedgeLeg:
+    """v3.0: explicit hedge-leg risk state machine.
+    States: POSTED_MAKER -> FILLED (maker|taker) | FLATTENED (primary unwound).
+    """
+    client_order_id: str
+    pair_group_id: str
+    primary_symbol: str
+    primary_order_coid: str
+    symbol: str
+    side: str
+    notional_usd: float
+    limit_price: float
+    btc_beta: float
+    pod: str
+    venue: str
+    state: str
+    created_ts: float
+    deadline_ts: float
+    stop_distance_bps: float
+    target_distance_bps: float
+    meta_prob: float
+    attempts: int = 0
+    shadow: bool = False
+    exchange_sent: bool = False
+    fill_price: float = 0.0
+    liquidity: str = ""
+    filled_ts: float = 0.0
+
+
 class SmartExecutionEngine:
     """
-    Pillar 5: Urgency-Driven Smart Execution Engine (EMS) v2.2.
+    Pillar 5: Smart Execution Engine (EMS) v3.0 — hedge-leg state machine + cost calibration.
     - Deterministic idempotent clientOrderId generation
     - Passive POST_ONLY Microprice Maker Pegging
     - Microsecond Toxic-Flow Cancel Shield (Queue Depletion + BTC Lead Impulse + Microprice Flip)
@@ -71,6 +102,23 @@ class SmartExecutionEngine:
         self.positions: Dict[str, PositionRecord] = {}
         self.closed_trades: Deque[Dict[str, Any]] = deque(maxlen=150)
         self._peak_pnl_bps: Dict[str, float] = {}  # Tracks peak unrealized profit bps per position / pair
+        # v3.0 hedge-leg state machine
+        self.hedge_legs: Dict[str, HedgeLeg] = {}
+        self.total_closes: int = 0
+        self.shadow_fills: int = 0
+        self.on_close_callback: Optional[Callable[[Dict[str, Any]], None]] = None
+        self.leg_flatten_count: int = 0
+        self.hedge_taker_fallbacks: int = 0
+        self._binance: Optional[BinanceConnector] = None
+        self._bybit: Optional[BybitV5Connector] = None
+        # v3.0 cost model calibrated from real fills (feeds friction gate)
+        self.measured_maker_fee_bps: float = config.ems.maker_fee_bps
+        self.measured_taker_fee_bps: float = config.ems.taker_fee_bps
+        self.measured_slippage_bps: float = 0.0
+        # v3.0 (5.2) paper-realism knobs: latency + penetration requirement
+        self.paper_latency_sec: float = 0.35
+        self.paper_fill_penetration_bps: float = 0.1
+        self._slip_samples: Deque[float] = deque(maxlen=200)
 
         # Accounting & Execution Telemetry
         self.realized_pnl_usd: float = 0.0
@@ -90,6 +138,26 @@ class SmartExecutionEngine:
     @property
     def resting_notional_usd(self) -> float:
         return sum(o.notional_usd for o in self.active_orders.values() if not o.shadow and o.intent == "ENTRY")
+
+    def set_connectors(
+        self,
+        binance: Optional[BinanceConnector] = None,
+        bybit: Optional[BybitV5Connector] = None,
+    ) -> None:
+        """v3.0: engine injects live connectors so hedge legs can be sent for real on TESTNET/MAINNET."""
+        self._binance = binance
+        self._bybit = bybit
+
+    def measured_cost_bps(self) -> Dict[str, float]:
+        """v3.0 cost model calibrated from observed fills (used by the friction gate)."""
+        if self._slip_samples:
+            self.measured_slippage_bps = round(sum(self._slip_samples) / len(self._slip_samples), 3)
+        return {
+            "maker_fee_bps": round(self.measured_maker_fee_bps, 3),
+            "taker_fee_bps": round(self.measured_taker_fee_bps, 3),
+            "slippage_bps": round(self.measured_slippage_bps, 3),
+            "samples": len(self._slip_samples),
+        }
 
     async def submit_approved_signal(
         self,
@@ -202,6 +270,9 @@ class SmartExecutionEngine:
     def on_market_tick(self, slot: MarketStateSlot, btc_mid: float) -> None:
         now = time.time()
 
+        # v3.0: advance hedge-leg state machine every tick (maker -> taker -> flatten)
+        self._process_hedge_legs(now)
+
         orders_snapshot = list(self.active_orders.values())
         for order in orders_snapshot:
             if order.client_order_id not in self.active_orders:
@@ -249,16 +320,20 @@ class SmartExecutionEngine:
                 continue
 
             if self.config.mode == ExecutionMode.PAPER_LIVE or order.shadow:
+                # v3.0 (5.2): realistic paper fills.
+                #  - latency: no fill can occur before our order could physically reach the book
+                #  - penetration: price must trade THROUGH the limit, not merely touch it
+                #  - queue: we still need the queue ahead of us to clear
+                age = now - order.created_ts
+                latency_ok = age >= self.paper_latency_sec
+                pen = self.paper_fill_penetration_bps / 10_000.0
                 crossed_through = (
-                    (order.side == "BUY" and slot.spot_ask <= order.limit_price)
-                    or (order.side == "SELL" and slot.spot_bid >= order.limit_price)
-                )
-                at_touch = (
-                    (order.side == "BUY" and slot.spot_bid <= order.limit_price * 1.00005)
-                    or (order.side == "SELL" and slot.spot_ask >= order.limit_price * 0.99995)
+                    (order.side == "BUY" and slot.spot_ask <= order.limit_price * (1.0 - pen))
+                    or (order.side == "SELL" and slot.spot_bid >= order.limit_price * (1.0 + pen))
                 )
                 order.queue_ahead_qty = max(0.0, order.queue_ahead_qty - curr_top_qty * 0.14)
-                if crossed_through or (at_touch and order.queue_ahead_qty <= 0.0 and (now - order.created_ts) >= 0.8):
+                queue_cleared = order.queue_ahead_qty <= 0.0 and age >= 0.8
+                if latency_ok and crossed_through and queue_cleared:
                     self._execute_confirmed_fill(order, fill_price=order.limit_price, liquidity="MAKER")
                     continue
 
@@ -396,33 +471,183 @@ class SmartExecutionEngine:
             shadow=order.shadow,
         )
 
-        # Atomic Zero-Legging Pair Auto-Hedge: immediately fill partner leg the split-second primary passive leg fills!
-        if order.pair_hedge_symbol and order.pair_hedge_side and self.ring is not None:
-            h_slot = self.ring.slots.get(order.pair_hedge_symbol)
-            if h_slot and h_slot.mid_price > 0 and order.pair_hedge_symbol not in self.positions:
-                h_px = h_slot.spot_bid if order.pair_hedge_side == "BUY" else h_slot.spot_ask
-                if h_px <= 0:
-                    h_px = h_slot.mid_price
-                # True Inverse-Volatility / Beta-Weighted Hedge Sizing so Leg A & Leg B volatility cancel to 0.00%!
-                beta_ratio = max(0.40, min(2.20, order.btc_beta / max(h_slot.btc_beta, 0.30)))
-                hedge_notional = max(8.0, order.notional_usd * beta_ratio)
-                self._open_confirmed_leg(
-                    symbol=order.pair_hedge_symbol,
-                    side=order.pair_hedge_side,
-                    pod=order.pod,
-                    venue=order.venue,
-                    client_order_id=f"{order.client_order_id}_hdg",
-                    fill_price=h_px,
-                    notional_usd=hedge_notional,
-                    liquidity="MAKER",
-                    stop_distance_bps=order.stop_distance_bps,
-                    target_distance_bps=order.target_distance_bps,
-                    btc_beta=h_slot.btc_beta,
-                    meta_prob=order.meta_prob,
-                    regime=h_slot.regime,
-                    pair_group_id=order.pair_group_id,
-                    shadow=order.shadow,
+        # v3.0 LEG-RISK STATE MACHINE: the hedge leg NEVER fills instantly for free.
+        # primary filled -> post-only hedge (short timeout) -> taker/IOC fallback -> flatten primary if still unhedged.
+        if order.pair_hedge_symbol and order.pair_hedge_side:
+            self._enqueue_hedge_leg(order)
+
+    # ------------------------------------------------------------------
+    # v3.0: Hedge Leg Risk State Machine
+    # ------------------------------------------------------------------
+    def _enqueue_hedge_leg(self, order: SmartOrder) -> None:
+        """Primary leg just filled. Queue the hedge leg for real, delayed execution."""
+        now = time.time()
+        group = order.pair_group_id or f"GRP_{order.client_order_id}"
+        if any(h.pair_group_id == group and h.state not in ("ABANDONED", "FLATTENED") for h in self.hedge_legs.values()):
+            return
+        h_slot = self.ring.slots.get(order.pair_hedge_symbol) if self.ring else None
+        if h_slot is None or h_slot.mid_price <= 0:
+            # Cannot price the hedge => immediately flatten the primary (fail-closed).
+            self._flatten_unhedged_primary(order, reason="HEDGE_NO_MARKET_DATA")
+            return
+
+        beta_ratio = max(0.40, min(2.20, order.btc_beta / max(h_slot.btc_beta, 0.30)))
+        hedge_notional = max(8.0, order.notional_usd * beta_ratio)
+        # Post-only at the touch (we are the maker). Never crosses the book.
+        limit_px = h_slot.spot_bid if order.pair_hedge_side == "BUY" else h_slot.spot_ask
+        if limit_px <= 0:
+            limit_px = h_slot.mid_price
+
+        hid = f"{order.client_order_id}_hdg"
+        self.hedge_legs[hid] = HedgeLeg(
+            client_order_id=hid,
+            pair_group_id=group,
+            primary_symbol=order.symbol,
+            primary_order_coid=order.client_order_id,
+            symbol=order.pair_hedge_symbol,
+            side=order.pair_hedge_side or "SELL",
+            notional_usd=round(hedge_notional, 2),
+            limit_price=limit_px,
+            btc_beta=h_slot.btc_beta,
+            pod=order.pod,
+            venue=order.venue,
+            state="POSTED_MAKER",
+            created_ts=now,
+            deadline_ts=now + self.config.ems.hedge_post_only_timeout_sec,
+            stop_distance_bps=order.stop_distance_bps,
+            target_distance_bps=order.target_distance_bps,
+            meta_prob=order.meta_prob,
+            shadow=order.shadow,
+        )
+        self.journal.append(
+            "HEDGE_LEG_POSTED",
+            order.pair_hedge_symbol,
+            {
+                "pair_group": group,
+                "notional_usd": round(hedge_notional, 2),
+                "limit_price": round(limit_px, 6),
+                "timeout_sec": self.config.ems.hedge_post_only_timeout_sec,
+                "mode": self.config.mode.value,
+            },
+        )
+        if not order.shadow and self.config.mode in (ExecutionMode.TESTNET, ExecutionMode.MAINNET):
+            self._dispatch_exchange_hedge(self.hedge_legs[hid])
+
+    def _dispatch_exchange_hedge(self, leg: "HedgeLeg") -> None:
+        """v3.0: In TESTNET/MAINNET actually SEND the hedge order to the exchange (was missing entirely)."""
+        if self._binance is None and self._bybit is None:
+            self.journal.append("HEDGE_DISPATCH_SKIPPED", leg.symbol, {"reason": "NO_CONNECTOR"})
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self._async_send_hedge(leg))
+
+    async def _async_send_hedge(self, leg: "HedgeLeg") -> None:
+        qty = leg.notional_usd / max(leg.limit_price, 1e-9)
+        try:
+            if leg.venue == "BINANCE_USDM" and self._binance is not None and self._binance.api_key:
+                await self._binance.place_order_idempotent(
+                    symbol=leg.symbol, side=leg.side, order_type="LIMIT",
+                    quantity=qty, client_order_id=leg.client_order_id,
+                    price=leg.limit_price, post_only=True,
                 )
+            elif leg.venue == "BYBIT_V5" and self._bybit is not None and self._bybit.api_key:
+                await self._bybit.place_order_idempotent(
+                    symbol=leg.symbol, side=leg.side, order_type="LIMIT",
+                    qty=qty, order_link_id=leg.client_order_id,
+                    price=leg.limit_price, post_only=True,
+                )
+            leg.exchange_sent = True
+            self.journal.append("HEDGE_SENT_TO_EXCHANGE", leg.symbol, {"coid": leg.client_order_id, "venue": leg.venue})
+        except Exception as exc:
+            self.journal.append("HEDGE_EXCHANGE_ERR", leg.symbol, {"coid": leg.client_order_id, "err": str(exc)})
+            leg.exchange_sent = False
+
+    def _process_hedge_legs(self, now: float) -> None:
+        """Advance every open hedge leg through: maker fill -> taker fallback -> flatten primary."""
+        if self.ring is None or not self.hedge_legs:
+            return
+        for leg in list(self.hedge_legs.values()):
+            if leg.state in ("FILLED", "ABANDONED", "FLATTENED"):
+                continue
+            slot = self.ring.slots.get(leg.symbol)
+            if slot is None or slot.mid_price <= 0:
+                continue
+
+            # 1. Try passive maker fill: only if price TRADES THROUGH our limit (no free fills).
+            crossed = (
+                (leg.side == "BUY" and slot.spot_ask <= leg.limit_price)
+                or (leg.side == "SELL" and slot.spot_bid >= leg.limit_price)
+            )
+            if crossed:
+                self._fill_hedge_leg(leg, leg.limit_price, "MAKER", now)
+                continue
+
+            # 2. Timeout => taker/IOC fallback (cross the spread, pay taker fee + slippage)
+            if now >= leg.deadline_ts:
+                if self.config.ems.hedge_taker_fallback and leg.attempts < self.config.ems.hedge_max_retry + 1:
+                    leg.attempts += 1
+                    # Adverse fill: we pay the far touch + slippage haircut.
+                    slip = max(0.0, slot.spread_bps * 0.35) / 10_000.0
+                    if leg.side == "BUY":
+                        px = max(slot.spot_ask, slot.mid_price * (1.0 + slip))
+                    else:
+                        px = min(slot.spot_bid, slot.mid_price * (1.0 - slip)) if slot.spot_bid > 0 else slot.mid_price * (1.0 - slip)
+                    self._fill_hedge_leg(leg, px, "TAKER", now)
+                    continue
+                # 3. Still unhedged => FLATTEN the primary leg. Never carry naked pair risk.
+                self._flatten_unhedged_primary(leg, reason="HEDGE_TAKER_FALLBACK_FAILED")
+                leg.state = "FLATTENED"
+
+    def _fill_hedge_leg(self, leg: "HedgeLeg", fill_price: float, liquidity: str, now: float) -> None:
+        leg.state = "FILLED"
+        leg.fill_price = fill_price
+        leg.liquidity = liquidity
+        leg.filled_ts = now
+        self._open_confirmed_leg(
+            symbol=leg.symbol,
+            side=leg.side,
+            pod=leg.pod,
+            venue=leg.venue,
+            client_order_id=leg.client_order_id,
+            fill_price=fill_price,
+            notional_usd=leg.notional_usd,
+            liquidity=liquidity,
+            stop_distance_bps=leg.stop_distance_bps,
+            target_distance_bps=leg.target_distance_bps,
+            btc_beta=leg.btc_beta,
+            meta_prob=leg.meta_prob,
+            regime="HEDGE",
+            pair_group_id=leg.pair_group_id,
+            shadow=leg.shadow,
+        )
+        if leg.attempts > 0:
+            self.journal.append(
+                "HEDGE_TAKER_FALLBACK",
+                leg.symbol,
+                {"pair_group": leg.pair_group_id, "attempts": leg.attempts, "slippage_cost_usd": round(leg.notional_usd * 0.0005, 4)},
+            )
+        self.journal.append("HEDGE_LEG_FILLED", leg.symbol, {"liquidity": liquidity, "price": round(fill_price, 6)})
+
+    def _flatten_unhedged_primary(self, order_or_leg: Any, reason: str) -> None:
+        """Fail-closed: if the hedge cannot be established, immediately flatten the primary at taker prices."""
+        symbol = getattr(order_or_leg, "primary_symbol", None) or getattr(order_or_leg, "symbol", "")
+        pos = self.positions.get(symbol)
+        if pos is None:
+            self.journal.append("UNHEDGED_FLATTEN_SKIPPED", symbol, {"reason": reason, "note": "NO_PRIMARY_POSITION"})
+            return
+        slot = self.ring.slots.get(symbol) if self.ring else None
+        exit_px = pos.mark_price
+        if slot is not None and slot.mid_price > 0:
+            slip = max(0.0, slot.spread_bps * 0.5) / 10_000.0
+            exit_px = (slot.spot_bid * (1.0 - slip)) if pos.side == "LONG" else (slot.spot_ask * (1.0 + slip))
+            if exit_px <= 0:
+                exit_px = slot.mid_price
+        self._close_position(pos, exit_px, "TAKER", f"UNHEDGED_FLATTEN:{reason}")
+        self.leg_flatten_count += 1
+        self.journal.append("UNHEDGED_PRIMARY_FLATTENED", symbol, {"reason": reason, "exit_price": round(exit_px, 6)})
 
     def _open_confirmed_leg(
         self,
@@ -446,6 +671,8 @@ class SmartExecutionEngine:
         fee_usd = notional_usd * (fee_bps / 10_000.0)
         taker_counterfactual_usd = notional_usd * ((self.config.ems.taker_fee_bps + 2.0) / 10_000.0)
 
+        if shadow:
+            self.shadow_fills += 1
         if not shadow:
             self.fees_paid_usd += fee_usd
             self.realized_pnl_usd -= fee_usd
@@ -454,6 +681,10 @@ class SmartExecutionEngine:
                 self.maker_fee_saved_usd += max(0.0, taker_counterfactual_usd - fee_usd)
             else:
                 self.total_taker_fills += 1
+            # v3.0: calibrate real cost from fills (7.4) -> feeds friction gate
+            self.measured_maker_fee_bps = self.config.ems.maker_fee_bps
+            if liquidity == "TAKER":
+                self.measured_taker_fee_bps = round(0.9 * self.measured_taker_fee_bps + 0.1 * fee_bps, 4)
 
         qty = notional_usd / max(fill_price, 1e-9)
         fill_id = f"fill_{int(time.time()*1000)}_{symbol.lower()}"
@@ -541,6 +772,10 @@ class SmartExecutionEngine:
                 self.maker_fee_saved_usd += max(0.0, taker_cf - exit_fee)
             else:
                 self.total_taker_fills += 1
+            # v3.0: record realized slippage proxy (bps between mark and taker exit) for cost model
+            if pos.mark_price > 0 and liquidity == "TAKER":
+                slip_bps = abs(pos.mark_price - exit_price) / max(pos.mark_price, 1e-9) * 10_000.0
+                self._slip_samples.append(slip_bps)
 
         close_record = {
             "fill_id": pos.fill_id,
@@ -559,6 +794,12 @@ class SmartExecutionEngine:
             "closed_ts": time.time(),
         }
         self.closed_trades.appendleft(close_record)
+        self.total_closes += 1
+        if self.on_close_callback:
+            try:
+                self.on_close_callback(close_record)
+            except Exception:
+                pass
         self.journal.append("POSITION_CLOSED", pos.symbol, close_record)
         if self.on_fill_callback:
             self.on_fill_callback({"is_exit": True, **close_record})
@@ -572,11 +813,23 @@ class SmartExecutionEngine:
         self.active_orders.clear()
         self._peak_pnl_bps.clear()
 
+        # v3.0: cancel any in-flight hedge legs too
+        hdg_canceled = 0
+        for h in self.hedge_legs.values():
+            if h.state not in ("FILLED", "ABANDONED", "FLATTENED"):
+                h.state = "ABANDONED"
+                hdg_canceled += 1
+
         flattened = len(self.positions)
         for pos in list(self.positions.values()):
             self._close_position(pos, exit_price=pos.mark_price, liquidity="TAKER", exit_reason=reason)
 
-        summary = {"canceled_orders": canceled, "flattened_positions": flattened, "reason": reason}
+        summary = {
+            "canceled_orders": canceled,
+            "flattened_positions": flattened,
+            "canceled_hedge_legs": hdg_canceled,
+            "reason": reason,
+        }
         self.journal.append("EMERGENCY_FLATTEN_EXECUTED", "PORTFOLIO", summary)
         return summary
 
@@ -630,6 +883,35 @@ class SmartExecutionEngine:
             ],
             "closed_trades": list(self.closed_trades),
             "order_history": list(self.order_history),
+            "total_closes": int(self.total_closes),
+            "leg_flatten_count": int(self.leg_flatten_count),
+            "measured_maker_fee_bps": round(self.measured_maker_fee_bps, 4),
+            "measured_taker_fee_bps": round(self.measured_taker_fee_bps, 4),
+            "hedge_legs": [
+                {
+                    "client_order_id": h.client_order_id,
+                    "pair_group_id": h.pair_group_id,
+                    "primary_symbol": h.primary_symbol,
+                    "primary_order_coid": h.primary_order_coid,
+                    "symbol": h.symbol,
+                    "side": h.side,
+                    "notional_usd": h.notional_usd,
+                    "limit_price": h.limit_price,
+                    "btc_beta": h.btc_beta,
+                    "pod": h.pod,
+                    "venue": h.venue,
+                    "state": h.state,
+                    "created_ts": h.created_ts,
+                    "deadline_ts": h.deadline_ts,
+                    "stop_distance_bps": h.stop_distance_bps,
+                    "target_distance_bps": h.target_distance_bps,
+                    "meta_prob": h.meta_prob,
+                    "attempts": h.attempts,
+                    "fill_price": h.fill_price,
+                    "liquidity": h.liquidity,
+                }
+                for h in self.hedge_legs.values()
+            ],
         }
 
     def restore_checkpoint(self, data: Dict[str, Any]) -> None:
@@ -665,3 +947,34 @@ class SmartExecutionEngine:
             self.positions[rec.symbol] = rec
         self.closed_trades = deque(data.get("closed_trades") or [], maxlen=150)
         self.order_history = deque(data.get("order_history") or [], maxlen=120)
+        # v3.0 restored state
+        self.total_closes = int(data.get("total_closes", 0))
+        self.leg_flatten_count = int(data.get("leg_flatten_count", 0))
+        self.measured_maker_fee_bps = float(data.get("measured_maker_fee_bps", self.config.ems.maker_fee_bps))
+        self.measured_taker_fee_bps = float(data.get("measured_taker_fee_bps", self.config.ems.taker_fee_bps))
+        for h in data.get("hedge_legs") or []:
+            try:
+                self.hedge_legs[str(h["client_order_id"])] = HedgeLeg(
+                    client_order_id=str(h["client_order_id"]),
+                    pair_group_id=str(h.get("pair_group_id", "")),
+                    primary_symbol=str(h.get("primary_symbol", "")),
+                    primary_order_coid=str(h.get("primary_order_coid", "")),
+                    symbol=str(h["symbol"]),
+                    side=str(h["side"]),
+                    notional_usd=float(h.get("notional_usd", 0.0)),
+                    limit_price=float(h.get("limit_price", 0.0)),
+                    btc_beta=float(h.get("btc_beta", 1.0)),
+                    pod=str(h.get("pod", "")),
+                    venue=str(h.get("venue", "BINANCE_USDM")),
+                    state=str(h.get("state", "POSTED_MAKER")),
+                    created_ts=float(h.get("created_ts", time.time())),
+                    deadline_ts=float(h.get("deadline_ts", time.time() + 5.0)),
+                    stop_distance_bps=float(h.get("stop_distance_bps", 90.0)),
+                    target_distance_bps=float(h.get("target_distance_bps", 45.0)),
+                    meta_prob=float(h.get("meta_prob", 0.5)),
+                    attempts=int(h.get("attempts", 0)),
+                    fill_price=float(h.get("fill_price", 0.0)),
+                    liquidity=str(h.get("liquidity", "")),
+                )
+            except Exception:
+                continue
