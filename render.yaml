@@ -10,17 +10,17 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.13.0
-      # Render requires a public bind. v3.0 refuses to start without a strong PIN.
+      # v3.0.2: set EXPLICITLY. Auto-detection exists as a fallback, but being
+      # explicit here removes all doubt. Binding 127.0.0.1 in a container makes
+      # Render's port scan fail ("Detected open ports on localhost").
       - key: AEGIS_HOST
         value: 0.0.0.0
-      # SET THIS YOURSELF IN THE RENDER DASHBOARD: 12+ random chars, letter + digit.
-      # Do not commit a real PIN to git.
+      # SET THIS YOURSELF in the Render dashboard: 8+ chars, letter AND digit.
       - key: AEGIS_PIN
         sync: false
       - key: AEGIS_MODE
         value: PAPER_LIVE
       - key: AEGIS_INITIAL_EQUITY
         value: "150"
-      # Restrict CORS to your dashboard origin(s), comma separated.
       - key: AEGIS_CORS_ORIGINS
         sync: false

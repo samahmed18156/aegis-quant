@@ -1,4 +1,4 @@
-# AEGIS-QUANT v3.0.1
+# AEGIS-QUANT v3.0.2
 
 **A crypto perp trading system that is honest about what it does and does not know.**
 
@@ -81,7 +81,7 @@ If you skip step 1, the bot runs **shadow-only**. That is deliberate.
 | Variable | Default | Notes |
 |---|---|---|
 | `AEGIS_MODE` | `PAPER_LIVE` | `PAPER_LIVE` \| `TESTNET` \| `MAINNET` |
-| `AEGIS_HOST` | `127.0.0.1` | `0.0.0.0` requires a strong `AEGIS_PIN` |
+| `AEGIS_HOST` | auto | `127.0.0.1` locally; `0.0.0.0` on PaaS/containers. Public bind requires a strong `AEGIS_PIN` |
 | `AEGIS_PIN` | *(empty)* | ≥8 chars, letter + digit required for public bind |
 | `AEGIS_CORS_ORIGINS` | *(empty)* | Comma-separated allowlist |
 | `AEGIS_INITIAL_EQUITY` | `10000` | Paper starting balance |

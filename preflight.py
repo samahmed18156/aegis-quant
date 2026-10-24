@@ -64,7 +64,7 @@ def local_checks(pin_arg: str | None) -> None:
         "run_cockpit.py", "train_meta.py", "requirements.txt", "render.yaml",
         "aegis/engine.py", "aegis/brain.py", "aegis/ems.py", "aegis/risk.py",
         "aegis/labeling.py", "aegis/stats.py", "aegis/monitor.py",
-        "ui/index.html", "README.md", "CHANGELOG.md", "RUNBOOK.md", "DEPLOY.md", "preflight.py", "deploy.bat",
+        "ui/index.html", "README.md", "CHANGELOG.md", "RUNBOOK.md", "DEPLOY.md", "preflight.py", "deploy.bat", "watch_deploy.py",
     ]
     for f in required:
         p = ROOT / f
@@ -100,6 +100,9 @@ def local_checks(pin_arg: str | None) -> None:
     explicit_host = os.getenv("AEGIS_HOST")
     if render_env:
         report(OK, f"PaaS detected; host resolves to {explicit_host or '0.0.0.0'} (auto)")
+        if explicit_host and explicit_host in ("127.0.0.1", "localhost"):
+            report(FAIL, f"AEGIS_HOST={explicit_host} on a PaaS will FAIL the platform port scan")
+            report(FAIL, "  -> Render needs AEGIS_HOST=0.0.0.0")
     elif explicit_host:
         report(OK, f"AEGIS_HOST explicitly set to {explicit_host}")
     else:
@@ -164,8 +167,8 @@ def remote_checks(url: str, pin: str | None) -> None:
         status, body = _get("/api/health")
         v = body.get("v", "?")
         report(OK if status == 200 else FAIL, f"/api/health -> {status}, version={v}")
-        if v == "3.0":
-            report(OK, "running v3.0")
+        if str(v).startswith("3.0"):
+            report(OK, f"running v{v}")
         else:
             report(WARN, f"still reporting {v} (deploy may still be building)")
     except Exception as e:

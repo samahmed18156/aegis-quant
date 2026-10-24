@@ -4,6 +4,46 @@ All notable changes to AEGIS-QUANT.
 
 ---
 
+## [3.0.2] — 2026-10-24
+
+**Theme: the code was right, the binding was wrong.**
+
+Deploying v3.0.1 to Render failed the platform health check:
+
+```
+==> No open ports detected on 0.0.0.0, continuing to scan...
+==> Port scan timeout reached. Detected open ports on localhost
+    -- did you mean to bind one of these to 0.0.0.0?
+```
+
+The app started perfectly — but bound `127.0.0.1`. A container's reverse proxy
+cannot reach loopback, so the service was unreachable while looking healthy.
+
+### Fixed
+
+- **CRITICAL — PaaS bind detection was too narrow.** v3.0.1 only checked a literal
+  `RENDER` environment variable. On the real Render service that variable was not
+  present, so the safe `127.0.0.1` default was chosen. Detection now uses
+  independent signals: 18 platform markers (Render, Fly, Railway, Heroku, Kinsta,
+  Azure, AWS), container filesystem markers (`/.dockerenv`, `/run/.containerenv`),
+  and the platform `PORT` convention.
+- **Boot is now never silent about binding.** Every start logs
+  `bind=<host>:<port> paas_detected=<bool> AEGIS_HOST=<value> PORT=<value>`.
+  If a container platform is detected but a loopback bind was selected, a loud
+  warning explains the consequence and the fix.
+- `render.yaml` sets `AEGIS_HOST=0.0.0.0` explicitly, so a Blueprint deploy cannot
+  depend on auto-detection at all.
+
+### Added
+
+- 11 regression tests pinning every PaaS signal and confirming local use still
+  binds loopback. (62 tests total.)
+- Verified end-to-end in a container-like environment: the process listens on
+  `0.0.0.0:10000` and `/api/health` returns `200` when called from a **non-loopback**
+  container address — exactly how Render's proxy reaches it.
+
+---
+
 ## [3.0.1] — 2026-10-24
 
 **Theme: the training result was correct — and that exposed a dangerous gate.**

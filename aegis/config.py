@@ -31,21 +31,41 @@ def _load_dotenv_file(env_path: Path) -> None:
 _load_dotenv_file(BASE_DIR / ".env")
 
 
-def _is_paas() -> bool:
-    """Detect managed cloud platforms that REQUIRE binding to 0.0.0.0.
+# Environment variables that managed platforms inject into the container.
+# Render alone uses many; checking only a literal "RENDER" proved unreliable in production.
+_PAAS_MARKERS = (
+    "RENDER", "RENDER_SERVICE_ID", "RENDER_SERVICE_NAME", "RENDER_EXTERNAL_URL",
+    "RENDER_EXTERNAL_HOSTNAME", "RENDER_INSTANCE_ID", "RENDER_GIT_COMMIT",
+    "FLY_APP_NAME", "FLY_REGION", "RAILWAY_ENVIRONMENT", "RAILWAY_PROJECT_ID",
+    "DYNO", "KINSTA_APP_NAME",
+    "KUBERNETES_SERVICE_HOST", "AWS_EXECUTION_ENV", "WEBSITE_SITE_NAME",
+)
 
-    Render, Fly, Railway, Heroku and Docker-style hosts all inject one of these.
-    Without this, a localhost-default build would deploy and then fail the
-    platform health check (the port is open but unreachable from outside).
+
+def _is_paas() -> bool:
+    """Detect managed/containerised hosts that REQUIRE binding to 0.0.0.0.
+
+    v3.0.2 fix: the original check only looked for a literal RENDER variable.
+    On the real Render service that variable was absent, so the app fell back to
+    the safe 127.0.0.1 default and Render's port scan failed with:
+        "Detected open ports on localhost -- did you mean to bind one of these to 0.0.0.0?"
+
+    Binding localhost inside a container is ALWAYS wrong: the reverse proxy cannot
+    reach loopback. So we use several independent signals.
     """
-    return any(
-        os.getenv(k)
-        for k in ("RENDER", "RENDER_EXTERNAL_URL", "FLY_APP_NAME", "RAILWAY_ENVIRONMENT", "DYNO")
-    )
+    if any(os.getenv(k) for k in _PAAS_MARKERS):
+        return True
+    if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+        return True
+    # A managed host always injects PORT. Locally PORT is normally unset (we default to 8080).
+    if os.getenv("PORT"):
+        return True
+    return False
 
 
 def _default_host() -> str:
-    explicit = os.getenv("AEGIS_HOST")
+    """Explicit AEGIS_HOST wins; otherwise PaaS/container => 0.0.0.0, local => 127.0.0.1."""
+    explicit = (os.getenv("AEGIS_HOST") or "").strip()
     if explicit:
         return explicit
     return "0.0.0.0" if _is_paas() else "127.0.0.1"

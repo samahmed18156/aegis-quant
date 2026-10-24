@@ -397,7 +397,7 @@ def test_edge_estimate_shrinks_low_sample(tmp_path: Path):
 def test_version_is_consistent():
     root = Path(__file__).resolve().parent.parent
     engine_src = (root / "aegis" / "engine.py").read_text(encoding="utf-8")
-    assert 'VERSION_TAG = "3.0.1"' in engine_src
+    assert 'VERSION_TAG = "3.0.2"' in engine_src
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "3.0" in readme
     assert "institutional-grade" not in readme.lower()
@@ -499,3 +499,69 @@ def test_auc_above_floor_is_accepted(tmp_path: Path):
 def test_min_acceptable_auc_constant():
     from aegis.brain import MIN_ACCEPTABLE_AUC
     assert 0.50 < MIN_ACCEPTABLE_AUC <= 0.56
+
+
+# ----------------------------------------------------------------------
+# 8.1p  PaaS bind detection (v3.0.2 — production failure on Render)
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "env,expected_host",
+    [
+        ({"PORT": "10000"}, "0.0.0.0"),
+        ({"RENDER_SERVICE_ID": "srv-abc"}, "0.0.0.0"),
+        ({"RENDER_EXTERNAL_URL": "https://x.onrender.com"}, "0.0.0.0"),
+        ({"RENDER_EXTERNAL_HOSTNAME": "x.onrender.com"}, "0.0.0.0"),
+        ({"FLY_APP_NAME": "aegis"}, "0.0.0.0"),
+        ({"RAILWAY_ENVIRONMENT": "production"}, "0.0.0.0"),
+        ({"DYNO": "web.1"}, "0.0.0.0"),
+        ({"KUBERNETES_SERVICE_HOST": "10.0.0.1"}, "0.0.0.0"),
+        ({"WEBSITE_SITE_NAME": "aegis"}, "0.0.0.0"),
+    ],
+)
+def test_paas_signals_bind_public(monkeypatch, env, expected_host):
+    """Every one of these alone must be enough to bind 0.0.0.0.
+
+    Regression for the real Render failure: only a literal RENDER var was checked,
+    so the app bound 127.0.0.1 and Render's port scan reported
+    "Detected open ports on localhost".
+    """
+    from aegis.config import EngineConfig
+
+    for k in (
+        "AEGIS_HOST", "PORT", "RENDER", "RENDER_SERVICE_ID", "RENDER_SERVICE_NAME",
+        "RENDER_EXTERNAL_URL", "RENDER_EXTERNAL_HOSTNAME", "RENDER_INSTANCE_ID",
+        "RENDER_GIT_COMMIT", "FLY_APP_NAME", "FLY_REGION", "RAILWAY_ENVIRONMENT",
+        "RAILWAY_PROJECT_ID", "DYNO", "KINSTA_APP_NAME", "KUBERNETES_SERVICE_HOST",
+        "AWS_EXECUTION_ENV", "WEBSITE_SITE_NAME", "AEGIS_PIN",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("AEGIS_PIN", "ASdf12@#")
+
+    assert EngineConfig().host == expected_host
+
+
+def test_local_stays_loopback_with_all_paas_vars_cleared(monkeypatch):
+    from aegis.config import EngineConfig
+
+    for k in (
+        "AEGIS_HOST", "PORT", "RENDER", "RENDER_SERVICE_ID", "RENDER_SERVICE_NAME",
+        "RENDER_EXTERNAL_URL", "RENDER_EXTERNAL_HOSTNAME", "RENDER_INSTANCE_ID",
+        "RENDER_GIT_COMMIT", "FLY_APP_NAME", "FLY_REGION", "RAILWAY_ENVIRONMENT",
+        "RAILWAY_PROJECT_ID", "DYNO", "KINSTA_APP_NAME", "KUBERNETES_SERVICE_HOST",
+        "AWS_EXECUTION_ENV", "WEBSITE_SITE_NAME", "AEGIS_PIN",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    cfg = EngineConfig()
+    assert cfg.host == "127.0.0.1"
+    assert cfg.is_public_bind() is False
+
+
+def test_explicit_host_overrides_detection(monkeypatch):
+    from aegis.config import EngineConfig
+
+    monkeypatch.setenv("RENDER_SERVICE_ID", "srv-abc")
+    monkeypatch.setenv("AEGIS_HOST", "127.0.0.1")
+    monkeypatch.setenv("AEGIS_PIN", "ASdf12@#")
+    assert EngineConfig().host == "127.0.0.1"
