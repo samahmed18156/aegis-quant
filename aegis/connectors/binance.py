@@ -72,20 +72,37 @@ class BinanceConnector:
             pass
 
         # Automatic seamless fallback to live Binance Vision real-time stream + Testnet execution endpoint
+        # v3.0.3: this path MUST NEVER raise. A single unreachable venue used to throw,
+        # asyncio.gather() propagated it, and the whole sensory boot died silently —
+        # leaving the cockpit running with 0 coins and no data.
         t1 = time.perf_counter()
-        async with s.get(f"{self.VISION_API}/api/v3/time") as resp:
-            resp.raise_for_status()
-            self.last_rtt_ms = (time.perf_counter() - t1) * 1000.0
-            self.geo_fallback_active = True
-            self.active_rest_endpoint = self.VISION_API
-            self.active_ws_endpoint = self.VISION_WS
-            return {
-                "venue": "BINANCE_VISION_LIVE",
-                "endpoint": self.VISION_API,
-                "ws_endpoint": self.VISION_WS,
-                "rtt_ms": round(self.last_rtt_ms, 2),
-                "geo_mode": "US_GEO_BRIDGE_ACTIVE (Deploy AWS Tokyo ap-northeast-1 for 1.5ms Direct fapi)",
-            }
+        try:
+            async with s.get(f"{self.VISION_API}/api/v3/time") as resp:
+                resp.raise_for_status()
+                self.last_rtt_ms = (time.perf_counter() - t1) * 1000.0
+                self.geo_fallback_active = True
+                self.active_rest_endpoint = self.VISION_API
+                self.active_ws_endpoint = self.VISION_WS
+                return {
+                    "venue": "BINANCE_VISION_LIVE",
+                    "endpoint": self.VISION_API,
+                    "ws_endpoint": self.VISION_WS,
+                    "rtt_ms": round(self.last_rtt_ms, 2),
+                    "geo_mode": "US_GEO_BRIDGE_ACTIVE (Deploy AWS Tokyo ap-northeast-1 for 1.5ms Direct fapi)",
+                }
+        except Exception as exc:
+            self.last_connect_error = f"{type(exc).__name__}: {exc}"
+
+        # Last resort: report DEGRADED instead of crashing the engine.
+        self.geo_fallback_active = False
+        return {
+            "venue": "BINANCE_UNREACHABLE",
+            "endpoint": self.active_rest_endpoint,
+            "ws_endpoint": self.active_ws_endpoint,
+            "rtt_ms": None,
+            "geo_mode": "DEGRADED",
+            "error": getattr(self, "last_connect_error", "unknown"),
+        }
 
     def _sign_params(self, params: Dict[str, Any]) -> str:
         params["timestamp"] = int(time.time() * 1000)

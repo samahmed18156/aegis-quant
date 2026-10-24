@@ -397,7 +397,7 @@ def test_edge_estimate_shrinks_low_sample(tmp_path: Path):
 def test_version_is_consistent():
     root = Path(__file__).resolve().parent.parent
     engine_src = (root / "aegis" / "engine.py").read_text(encoding="utf-8")
-    assert 'VERSION_TAG = "3.0.2"' in engine_src
+    assert 'VERSION_TAG = "3.0.3"' in engine_src
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "3.0" in readme
     assert "institutional-grade" not in readme.lower()
@@ -565,3 +565,44 @@ def test_explicit_host_overrides_detection(monkeypatch):
     monkeypatch.setenv("AEGIS_HOST", "127.0.0.1")
     monkeypatch.setenv("AEGIS_PIN", "ASdf12@#")
     assert EngineConfig().host == "127.0.0.1"
+
+
+# ----------------------------------------------------------------------
+# 8.1q  Boot must never die silently (v3.0.3 production failure)
+# ----------------------------------------------------------------------
+def test_venue_probe_never_raises():
+    """A blocked venue must return a DEGRADED status, not throw.
+
+    Production incident: probe_connectivity() called raise_for_status() on its
+    fallback path with no try/except. asyncio.gather() propagated it, the boot
+    task died, and the cockpit served 0 coins with no visible error.
+    """
+    import inspect
+    from aegis.connectors.binance import BinanceConnector
+    from aegis.connectors.bybit import BybitV5Connector
+
+    for cls in (BinanceConnector, BybitV5Connector):
+        src = inspect.getsource(cls.probe_connectivity)
+        assert "raise_for_status" in src, "probe should still validate responses"
+        # the raise must be inside a try that returns DEGRADED on failure
+        assert "UNREACHABLE" in src or "DEGRADED" in src, (
+            f"{cls.__name__}.probe_connectivity must degrade, not raise"
+        )
+
+
+def test_engine_has_boot_supervisor():
+    from aegis.engine import AegisQuantEngine
+    assert hasattr(AegisQuantEngine, "_boot_sensory_supervised")
+    src = __import__("inspect").getsource(AegisQuantEngine._boot_sensory_supervised)
+    assert "BOOT_STAGE_FAILED" in src
+    assert "asyncio.sleep" in src, "must back off between retries"
+    assert "traceback" in src, "must capture the traceback"
+
+
+def test_boot_state_is_exposed_in_snapshot():
+    src = (Path(__file__).resolve().parent.parent / "aegis" / "engine.py").read_text(encoding="utf-8")
+    assert '"boot": {' in src
+    for key in ("completed", "stage", "attempts", "error"):
+        assert f'"{key}"' in src
+    # health endpoint must report it too, so uptime monitors can alert
+    assert '"boot_ok"' in src

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AEGIS-QUANT v3.0.2 — Live Trading & Telemetry Cockpit Entrypoint.
+AEGIS-QUANT v3.0.3 — Live Trading & Telemetry Cockpit Entrypoint.
 
 Starts:
   1. Cross-Exchange Sensory Cortex (Binance + Bybit perpetual WebSockets)

@@ -434,7 +434,7 @@
     <div class="brand">
       <div class="brand-mark">AQ</div>
       <div>
-        <div class="brand-title">AEGIS-QUANT <span class="muted mono" style="font-size:12px;">v3.0.2</span></div>
+        <div class="brand-title">AEGIS-QUANT <span class="muted mono" style="font-size:12px;">v3.0.3</span></div>
         <div class="brand-sub">24/7 Cloud Live Site • Singapore Mesh • PIN-Protected Controls • Fail-Closed by Design</div>
       </div>
     </div>
@@ -1213,6 +1213,7 @@ https://aegis-quant-live-4xjk.onrender.com/api/health
       const ts = s.training_state || {};
       const ex = s.expectancy || {};
       const dr = s.drift || {};
+      const bt = s.boot || {};
       const msgs = [];
       let bg = '';
 
@@ -1233,6 +1234,17 @@ https://aegis-quant-live-4xjk.onrender.com/api/health
         msgs.push(`<strong style="color:#6ee7b7;">TRAINED</strong> — backend <code>${ts.backend}</code>` +
                   (ts.validation_auc ? ` · AUC ${ts.validation_auc}` : '') +
                   (ts.data_range ? ` · ${ts.data_range}` : ''));
+      }
+
+      if (bt.stage && bt.stage !== 'RUNNING' && bt.stage !== 'SENSORY_READY') {
+        msgs.push(
+          `<strong style="color:#fbbf24;">BOOT IN PROGRESS</strong> — stage <code>${bt.stage}</code>` +
+          (bt.attempts ? ` · attempt ${bt.attempts}` : '') +
+          (bt.error ? ` · <span style="color:#fca5a5;">${bt.error}</span>` : '')
+        );
+      }
+      if (bt.error && bt.stage === 'SENSORY_FAILED_ALL_ATTEMPTS') {
+        msgs.push('<span style="color:#fca5a5;">Sensory cortex failed to start — no market data. Check venue connectivity.</span>');
       }
 
       if ((dr.degraded_pods || []).length) {

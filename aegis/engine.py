@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import time
+import traceback
 from collections import deque
 from dataclasses import asdict
 from typing import Any, Deque, Dict, List, Optional, Set
@@ -23,7 +24,7 @@ from aegis.risk import PortfolioRiskFirewall
 from aegis.sensory import SensoryCortex
 from aegis.telemetry import MarkoutAndShadowTelemetry
 
-VERSION_TAG = "3.0.2"
+VERSION_TAG = "3.0.3"
 
 
 class PinRateLimiter:
@@ -123,6 +124,13 @@ class AegisQuantEngine:
         self._loop_tasks: list[asyncio.Task[Any]] = []
         self._boot_task: Optional[asyncio.Task[Any]] = None
         self.started_ts: float = time.time()
+        # v3.0.3: boot supervision state — a silent boot failure left the cockpit
+        # running with 0 coins and no explanation. Never again.
+        self.boot_error: str = ""
+        self.boot_trace: str = ""
+        self.boot_attempts: int = 0
+        self.boot_stage: str = "INIT"
+        self.boot_completed: bool = False
 
     def verify_pin(self, provided_pin: str) -> bool:
         """v3.0 (6.1): no PIN configured => controls are LOCKED (fail-closed), never open."""
@@ -231,6 +239,61 @@ class AegisQuantEngine:
         exp = self.risk.compute_portfolio_exposures(self.ems.positions, self.config.risk.initial_equity_usd)
         return self.config.risk.initial_equity_usd + self.ems.realized_pnl_usd + exp["unrealized_pnl_usd"]
 
+    async def _boot_sensory_supervised(self, max_attempts: int = 12) -> None:
+        """Start the sensory cortex, retrying with backoff and logging every failure."""
+        for attempt in range(1, max_attempts + 1):
+            if self.stop_event.is_set():
+                return
+            self.boot_attempts = attempt
+            self.boot_stage = f"SENSORY_START_ATTEMPT_{attempt}"
+            try:
+                await self.sensory.start(self.stop_event)
+                if self.sensory.universe:
+                    self.boot_stage = "SENSORY_READY"
+                    self.boot_error = ""
+                    self.journal.append(
+                        "SENSORY_READY",
+                        "SYSTEM",
+                        {
+                            "attempt": attempt,
+                            "universe": len(self.sensory.universe),
+                            "venues": self.sensory.venue_status,
+                        },
+                    )
+                    return
+                raise RuntimeError(
+                    "sensory started but discovered 0 symbols "
+                    f"(venue_status={self.sensory.venue_status})"
+                )
+            except Exception as exc:
+                self.boot_error = f"{type(exc).__name__}: {exc}"
+                self.boot_trace = traceback.format_exc()[-1500:]
+                print(
+                    f"[AEGIS-QUANT v{VERSION_TAG}] BOOT ATTEMPT {attempt}/{max_attempts} FAILED: {self.boot_error}",
+                    flush=True,
+                )
+                print(self.boot_trace, flush=True)
+                self.journal.append(
+                    "BOOT_STAGE_FAILED",
+                    "SYSTEM",
+                    {"stage": self.boot_stage, "attempt": attempt, "error": self.boot_error},
+                )
+                # tear down any partial state before retrying so tasks do not duplicate
+                try:
+                    await self.sensory.stop()
+                except Exception:
+                    pass
+                backoff = min(60.0, 5.0 * attempt)
+                self.boot_stage = f"RETRY_BACKOFF_{int(backoff)}s"
+                await asyncio.sleep(backoff)
+
+        self.boot_stage = "SENSORY_FAILED_ALL_ATTEMPTS"
+        self.journal.append(
+            "BOOT_FAILED",
+            "SYSTEM",
+            {"error": self.boot_error, "attempts": max_attempts, "trace": self.boot_trace},
+        )
+
     async def start_background_services(self) -> None:
         # 0. Restore prior cloud/local paper trading state if available
         await self.load_cloud_checkpoint_on_boot()
@@ -242,7 +305,10 @@ class AegisQuantEngine:
             self.journal.append("FAIL_CLOSED_SHADOW_ONLY", "SYSTEM", {"reason": ts["warning"] or "UNTRAINED_MODEL"})
 
         # 1. Boot Sensory Cortex + Cross-Exchange WebSocket Mesh (Pillar 1)
-        await self.sensory.start(self.stop_event)
+        # v3.0.3: retried and journalled. Previously a single unreachable venue
+        # raised inside sensory.start(), the background task died, and the UI showed
+        # 0 coins forever with no error anywhere.
+        await self._boot_sensory_supervised()
         # v3.0 (1.4): give the EMS live connectors so hedge legs are really sent on TESTNET/MAINNET
         self.ems.set_connectors(binance=self.sensory.binance, bybit=self.sensory.bybit)
 
@@ -293,6 +359,8 @@ class AegisQuantEngine:
             ),
             encoding="utf-8",
         )
+        self.boot_completed = True
+        self.boot_stage = "RUNNING"
         sentinel_script = BASE_DIR / "run_sentinel.py"
         if sentinel_script.exists():
             self._sentinel_proc = subprocess.Popen(
@@ -639,6 +707,15 @@ class AegisQuantEngine:
                 "toxic_cancels_count": self.ems.toxic_cancels_count,
                 "toxic_adverse_saved_usd": round(self.ems.toxic_adverse_saved_usd, 2),
             },
+            "boot": {
+                "completed": self.boot_completed,
+                "stage": self.boot_stage,
+                "attempts": self.boot_attempts,
+                "error": self.boot_error,
+                "trace_tail": self.boot_trace[-600:] if self.boot_error else "",
+                "universe": len(self.sensory.universe),
+                "venues": self.sensory.venue_status,
+            },
             "training_state": self._training_state(),
             "drift": {
                 "pods": self.drift_monitor.summary(),
@@ -775,6 +852,9 @@ def create_web_app(engine: AegisQuantEngine) -> web.Application:
                 "ws": engine.sensory.live_stream_connected,
                 "coins": len(engine.sensory.universe),
                 "equity": round(engine.current_equity_usd, 2),
+                "boot": engine.boot_stage,
+                "boot_ok": engine.boot_completed,
+                "boot_error": engine.boot_error[:160],
             }
         )
 

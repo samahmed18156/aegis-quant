@@ -4,6 +4,56 @@ All notable changes to AEGIS-QUANT.
 
 ---
 
+## [3.0.3] — 2026-10-24
+
+**Theme: a silent boot death is worse than a crash.**
+
+The v3.0.2 deploy succeeded and the service reported **LIVE**, but it served
+`coins: 0`, `venue_status: {}`, `events_ingested: 0`. The cockpit looked healthy
+while doing absolutely nothing.
+
+### Root cause
+
+`probe_connectivity()` in both connectors ended with an **unprotected
+`raise_for_status()`** on its geo-fallback path:
+
+```python
+async with s.get(f"{self.VISION_API}/api/v3/time") as resp:
+    resp.raise_for_status()      # <-- no try/except
+```
+
+When both Binance and Bybit direct endpoints are geo-blocked, the fallback is the
+only path left. If it also fails, the exception propagates through `asyncio.gather`
+out of `sensory.start()`, and the background boot task dies. `on_startup` uses
+`create_task`, so **nothing ever awaited it** — the exception vanished.
+
+Result: HTTP server up, no market data, no error visible anywhere.
+
+### Fixed
+
+- **Venue probes can no longer raise.** Both connectors now catch every failure and
+  return an explicit `BINANCE_UNREACHABLE` / `BYBIT_UNREACHABLE` status with the
+  underlying error, instead of throwing.
+- **Boot is now supervised.** `_boot_sensory_supervised()` retries up to 12 times
+  with backoff (5s → 60s), tears down partial state between attempts, and journals
+  `BOOT_STAGE_FAILED` / `BOOT_FAILED` with the traceback.
+- **Boot state is visible.** `/api/state` reports `boot.stage`, `boot.attempts`,
+  `boot.error`, `boot.trace_tail` and `boot.venues`. `/api/health` reports
+  `boot_ok`, `boot` stage and `boot_error`, so an uptime monitor can alert on a
+  half-dead service.
+- Failure to discover any symbols now raises a descriptive error rather than
+  silently returning an empty universe.
+
+### Verified
+
+- **Network fully blocked** (every HTTP call patched to raise): boot survives,
+  retries, and still reaches `SENSORY_READY` via the scanner's static fallback.
+- **Normal operation** (both venues geo-blocked, exactly like Render Singapore):
+  `coins=20`, `ws=True`, `300-440 msg/s`, `boot_ok=True`, `attempts=1`.
+- 65 tests passing.
+
+---
+
 ## [3.0.2] — 2026-10-24
 
 **Theme: the code was right, the binding was wrong.**

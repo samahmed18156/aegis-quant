@@ -92,27 +92,41 @@ class BybitV5Connector:
             pass
 
         # CloudFront US IP 403 -> Seamless Live Perpetual Derivatives Bridge via OKX V5 SWAP
+        # v3.0.3: never raise. See binance.probe_connectivity for the incident this fixes.
         t1 = time.perf_counter()
-        async with s.get(f"{self.OKX_REST}/api/v5/public/instruments?instType=SWAP") as resp:
-            resp.raise_for_status()
-            data = await resp.json()
-            self.last_rtt_ms = (time.perf_counter() - t1) * 1000.0
-            for inst in data.get("data", []):
-                inst_id = inst.get("instId", "")
-                if inst_id.endswith("-USDT-SWAP"):
-                    base = inst_id.split("-")[0]
-                    try:
-                        self.okx_ct_val[f"{base}USDT"] = float(inst.get("ctVal", "1") or 1.0)
-                    except ValueError:
-                        self.okx_ct_val[f"{base}USDT"] = 1.0
-            self.geo_bridge_active = True
-            return {
-                "venue": "BYBIT_V5_WITH_OKX_PERP_ANCHOR",
-                "endpoint": self.OKX_REST,
-                "ws_endpoint": self.OKX_PUBLIC_WS,
-                "rtt_ms": round(self.last_rtt_ms, 2),
-                "geo_mode": "LIVE_PERP_DERIVATIVES_BRIDGE (Bybit V5 Direct active on AWS Tokyo ap-northeast-1)",
-            }
+        try:
+            async with s.get(f"{self.OKX_REST}/api/v5/public/instruments?instType=SWAP") as resp:
+                resp.raise_for_status()
+                data = await resp.json()
+                self.last_rtt_ms = (time.perf_counter() - t1) * 1000.0
+                for inst in data.get("data", []):
+                    inst_id = inst.get("instId", "")
+                    if inst_id.endswith("-USDT-SWAP"):
+                        base = inst_id.split("-")[0]
+                        try:
+                            self.okx_ct_val[f"{base}USDT"] = float(inst.get("ctVal", "1") or 1.0)
+                        except ValueError:
+                            self.okx_ct_val[f"{base}USDT"] = 1.0
+                self.geo_bridge_active = True
+                return {
+                    "venue": "BYBIT_V5_WITH_OKX_PERP_ANCHOR",
+                    "endpoint": self.OKX_REST,
+                    "ws_endpoint": self.OKX_PUBLIC_WS,
+                    "rtt_ms": round(self.last_rtt_ms, 2),
+                    "geo_mode": "LIVE_PERP_DERIVATIVES_BRIDGE (Bybit V5 Direct active on AWS Tokyo ap-northeast-1)",
+                }
+        except Exception as exc:
+            self.last_connect_error = f"{type(exc).__name__}: {exc}"
+
+        self.geo_bridge_active = False
+        return {
+            "venue": "BYBIT_UNREACHABLE",
+            "endpoint": self._rest_base,
+            "ws_endpoint": self.MAINNET_PUBLIC_WS,
+            "rtt_ms": None,
+            "geo_mode": "DEGRADED",
+            "error": getattr(self, "last_connect_error", "unknown"),
+        }
 
     async def arm_disconnect_cancel_all(self, time_window_sec: int = 10) -> Dict[str, Any]:
         """

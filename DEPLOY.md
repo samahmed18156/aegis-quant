@@ -1,4 +1,4 @@
-# AEGIS-QUANT v3.0.2 — DEPLOYMENT GUIDE (Render)
+# AEGIS-QUANT v3.0.3 — DEPLOYMENT GUIDE (Render)
 
 **Read step 1 before you push. v3.0.1 will refuse to boot if your PIN is weak.**
 
@@ -78,6 +78,32 @@ real orders are possible. The dashboard banner explains it. This is correct beha
 
 All ≈ 0.50 with a clean control. The features simply do not predict a 45 bps barrier
 on 15m crypto. Deploy anyway — it is safe, it just will not trade.
+
+---
+
+## STEP 1c — Two env vars your live service is missing
+
+The first successful deploy reported `equity: $10000` and `backend: UNTRAINED`.
+Both are configuration, not bugs.
+
+**Equipment:** Render → Environment → add:
+
+| Key | Value | Why |
+|---|---|---|
+| `AEGIS_INITIAL_EQUITY` | `150` | default is 10000; without this the cockpit simulates a $10k account |
+| `AEGIS_HOST` | `0.0.0.0` | explicit bind (auto-detection also works as of v3.0.3) |
+
+**Model:** `backend: UNTRAINED` (not `UNTRAINED_LOW_AUC`) means the model files
+were never uploaded — `.gitignore` excludes `models/*.onnx` and `models/*.json`.
+That is intentional and harmless: your model scored AUC 0.4967, so it would be
+refused as `UNTRAINED_LOW_AUC` anyway. Either state is shadow-only.
+
+To ship the model anyway (it will still be refused):
+```powershell
+git add -f models/meta_labeler.onnx models/meta_labeler_meta.json
+git commit -m "add meta-labeler (AUC 0.4967, refused by quality gate)"
+git push
+```
 
 ---
 
