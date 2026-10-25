@@ -7,6 +7,10 @@ from aegis.brain import AlphaSignal
 from aegis.config import EngineConfig
 from aegis.journal import MarketStateSlot
 
+# v3.0.4: residual beta assumed while a hedge leg is declared but not yet filled.
+# Reflects bounded legging risk, not a claim that the pair is already neutral.
+PARTIAL_HEDGE_RESIDUAL = 0.35
+
 
 @dataclass
 class PositionRecord:
@@ -212,19 +216,6 @@ class PortfolioRiskFirewall:
         target_notional = max(eq * sig.kelly_fraction * dd_mult, min_exchange_floor)
         target_notional = min(target_notional, eq * inv.max_single_position_pct)
 
-        if pod_is_shadow:
-            self.total_shadow_routed += 1
-            reason = "SHADOW_UNTRAINED_MODEL" if forced_shadow else "SHADOW_QUARANTINE_VIRTUAL"
-            return RiskVerdict(
-                True,
-                True,
-                round(max(target_notional, 100.0), 2),
-                reason,
-                round(est_friction_bps, 2),
-                0.0,
-                round(dd_mult, 3),
-            )
-
         # 7. Gross Account Leverage & Net BTC Beta Correlation Firewall
         min_notional_floor = 11.0 if eq < 400.0 else 50.0
         exp = self.compute_portfolio_exposures(positions, eq)
@@ -242,11 +233,26 @@ class PortfolioRiskFirewall:
                 round(dd_mult, 3),
             )
 
-        # v3.0: Beta firewall uses REAL confirmed position betas, not an assumed 5% for "hedged" pairs.
-        # For atomic pairs, net beta = sum of (signed_notional * real_beta) across both legs once filled.
-        # Until the hedge leg is confirmed filled, the primary leg carries FULL directional beta.
-        hedge_confirmed = bool(sig.pair_hedge_symbol) and self._hedge_leg_confirmed(positions, sig.pair_group_id)
-        effective_beta = (0.10 * slot.btc_beta) if hedge_confirmed else slot.btc_beta
+        # v3.0.4: Beta firewall grades exposure by how much of the pair is actually filled.
+        #
+        #   no hedge declared          -> FULL beta (a naked directional leg)
+        #   hedge declared, not filled -> 0.35 x beta (legging risk is real, but bounded:
+        #                                 the hedge is submitted the instant the primary
+        #                                 fills and the leg-risk machine flattens on failure)
+        #   hedge confirmed (both legs)-> 0.05 x beta (genuinely neutral)
+        #
+        # An earlier version treated an unfilled hedge as full beta, which made it
+        # mathematically impossible to open a NEW pair at $400: the first leg always
+        # arrives unconfirmed, so every pair was vetoed by its own firewall.
+        if not sig.pair_hedge_symbol:
+            effective_beta = slot.btc_beta
+            hedge_state = "NAKED"
+        elif self._hedge_leg_confirmed(positions, sig.pair_group_id):
+            effective_beta = 0.05 * slot.btc_beta
+            hedge_state = "CONFIRMED"
+        else:
+            effective_beta = PARTIAL_HEDGE_RESIDUAL * slot.btc_beta
+            hedge_state = "PENDING"
         trade_signed_beta_usd = sign * target_notional * effective_beta
         current_beta_usd = exp["net_btc_beta_usd"]
         proj_beta_usd = current_beta_usd + trade_signed_beta_usd
@@ -270,12 +276,29 @@ class PortfolioRiskFirewall:
             target_notional = clipped_notional
             proj_beta_usd = current_beta_usd + sign * target_notional * effective_beta
 
+        # v3.0.4: shadow orders pass through the SAME leverage and beta firewall as real
+        # orders, so paper results describe the account the operator actually intends to
+        # trade. Previously shadow returned early with a hardcoded $100 floor and skipped
+        # these caps entirely — on $150 that was 67% of equity per leg.
+        if pod_is_shadow:
+            self.total_shadow_routed += 1
+            reason = "SHADOW_UNTRAINED_MODEL" if forced_shadow else "SHADOW_QUARANTINE_VIRTUAL"
+            return RiskVerdict(
+                True,
+                True,
+                round(target_notional, 2),
+                reason,
+                round(est_friction_bps, 2),
+                round(proj_beta_usd / eq, 4),
+                round(dd_mult, 3),
+            )
+
         self.total_approved += 1
         return RiskVerdict(
             True,
             False,
             round(target_notional, 2),
-            "APPROVED",
+            f"APPROVED [{hedge_state}]",
             round(est_friction_bps, 2),
             round(proj_beta_usd / eq, 4),
             round(dd_mult, 3),

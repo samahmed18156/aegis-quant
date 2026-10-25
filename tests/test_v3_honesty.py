@@ -397,7 +397,7 @@ def test_edge_estimate_shrinks_low_sample(tmp_path: Path):
 def test_version_is_consistent():
     root = Path(__file__).resolve().parent.parent
     engine_src = (root / "aegis" / "engine.py").read_text(encoding="utf-8")
-    assert 'VERSION_TAG = "3.0.3"' in engine_src
+    assert 'VERSION_TAG = "3.0.4"' in engine_src
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "3.0" in readme
     assert "institutional-grade" not in readme.lower()
@@ -606,3 +606,97 @@ def test_boot_state_is_exposed_in_snapshot():
         assert f'"{key}"' in src
     # health endpoint must report it too, so uptime monitors can alert
     assert '"boot_ok"' in src
+
+
+# ----------------------------------------------------------------------
+# 8.1r  Shadow sizing must mirror real sizing (v3.0.4)
+# ----------------------------------------------------------------------
+def _mk_sig(symbol="SOLUSDT", kelly=0.10):
+    from aegis.brain import AlphaSignal
+    import time as _t
+    return AlphaSignal(
+        signal_id="t", ts_ns=_t.time_ns(), pod="LIQ_EXHAUSTION", symbol=symbol,
+        side="BUY", pair_group_id="G", regime="QUIET_RANGE",
+        expected_edge_bps=40.0, stop_distance_bps=90.0, target_distance_bps=46.0,
+        meta_prob=0.7, kelly_fraction=kelly,
+    )
+
+
+def _mk_slot(symbol="SOLUSDT", px=140.0):
+    from aegis.journal import MarketStateSlot
+    s = MarketStateSlot(symbol=symbol)
+    s.mid_price = px
+    s.spot_bid = px * 0.9993
+    s.spot_ask = px * 1.0007
+    s.spread_bps = 2.0
+    s.feed_latency_ms = 1.0
+    s.funding_rate_8h = 0.0001
+    s.btc_beta = 1.2
+    return s
+
+
+@pytest.mark.parametrize("equity", [150.0, 250.0, 400.0, 1000.0, 10_000.0])
+def test_shadow_notional_never_exceeds_position_cap(equity):
+    """Regression: shadow sizing used a hardcoded $100 floor, which on a $150
+    account was 67% of equity per leg. Paper data must describe the REAL account.
+    """
+    rf = PortfolioRiskFirewall(EngineConfig())
+    rf.model_shadow_only = True
+    v = rf.evaluate_signal(_mk_sig(), _mk_slot(), {}, equity, equity, 0.0, False)
+    cap = equity * EngineConfig().risk.max_single_position_pct
+    # The invariant that matters: a shadow leg may NEVER exceed the real position cap,
+    # whether it was approved or vetoed.
+    assert v.approved_notional_usd <= cap + 1e-6, (
+        f"shadow notional ${v.approved_notional_usd} exceeds {cap:.2f} cap on ${equity}"
+    )
+    if v.approved:
+        assert v.shadow_only, "an approved shadow order must be flagged shadow-only"
+
+
+def test_shadow_150_account_is_micro_sized():
+    """On $150 the shadow leg must be micro-sized, never the old $100 floor."""
+    rf = PortfolioRiskFirewall(EngineConfig())
+    rf.model_shadow_only = True
+    v = rf.evaluate_signal(_mk_sig(), _mk_slot(), {}, 150.0, 150.0, 0.0, False)
+    assert v.approved, f"$150 micro shadow order should be allowed ({v.reason})"
+    assert v.approved_notional_usd < 40.0, (
+        f"expected a micro leg on $150, got ${v.approved_notional_usd} (old bug: $100)"
+    )
+
+
+def test_hedged_pair_passes_beta_cap_where_naked_leg_is_vetoed():
+    """A hedged pair must survive the beta firewall that vetoes an equivalent naked leg."""
+    import time as _t
+    from aegis.brain import AlphaSignal
+
+    cfg = EngineConfig()
+    slot = _mk_slot()
+
+    naked = _mk_sig()
+    v_naked = PortfolioRiskFirewall(cfg).evaluate_signal(naked, slot, {}, 400.0, 400.0, 0.0, False)
+
+    hedged = AlphaSignal(
+        signal_id="h", ts_ns=_t.time_ns(), pod="CROSS_SECTIONAL_PAIRS", symbol="SOLUSDT",
+        side="BUY", pair_group_id="P", regime="QUIET_RANGE", expected_edge_bps=40.0,
+        stop_distance_bps=90.0, target_distance_bps=46.0, meta_prob=0.7, kelly_fraction=0.10,
+        pair_hedge_symbol="AVAXUSDT", pair_hedge_side="SELL",
+    )
+    v_hedged = PortfolioRiskFirewall(cfg).evaluate_signal(hedged, slot, {}, 400.0, 400.0, 0.0, False)
+
+    assert not v_naked.approved, "a naked 1.2-beta leg at $400 must hit the beta cap"
+    assert v_hedged.approved, f"hedged pair should pass, got {v_hedged.reason}"
+
+
+def test_shadow_and_real_sizing_agree():
+    """With the same inputs, shadow and real paths must size identically."""
+    cfg = EngineConfig()
+    rf_shadow = PortfolioRiskFirewall(cfg)
+    rf_shadow.model_shadow_only = True
+    rf_real = PortfolioRiskFirewall(cfg)
+    rf_real.model_shadow_only = False
+
+    sig = _mk_sig(kelly=0.10)
+    slot = _mk_slot()
+    v_shadow = rf_shadow.evaluate_signal(sig, slot, {}, 1000.0, 1000.0, 0.0, False)
+    v_real = rf_real.evaluate_signal(sig, slot, {}, 1000.0, 1000.0, 0.0, False)
+    assert v_shadow.approved_notional_usd == pytest.approx(v_real.approved_notional_usd, rel=0.01)

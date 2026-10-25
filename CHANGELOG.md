@@ -4,6 +4,52 @@ All notable changes to AEGIS-QUANT.
 
 ---
 
+## [3.0.4] — 2026-10-24
+
+**Theme: paper results must describe the account you will actually trade.**
+
+v3.0.3 fixed the silent boot failure and the live site came up healthy
+(`coins=20`, `ws=True`, `1470 msg/s`, 4 shadow positions, `-0.0%` net beta).
+Auditing that live snapshot exposed a sizing flaw that would have invalidated
+every paper result.
+
+### Fixed
+
+- **CRITICAL — shadow orders ignored the position cap.** The shadow branch
+  returned early with `max(target_notional, 100.0)` — a hardcoded **$100 floor**
+  applied after the equity-capped size had already been computed. On a $150
+  account, one leg would have been **$100 = 67% of equity**. Paper trading would
+  have measured a fantasy account, not the real one.
+- **Shadow now passes the full leverage and beta firewall.** It previously
+  skipped both, so shadow legs were systematically larger than real ones.
+  Shadow and real now produce identical notionals for identical inputs.
+- **The beta firewall made new pairs impossible.** v3.0's fix (1.5) required a
+  *confirmed filled* hedge before granting any beta credit. But a pair's first leg
+  always arrives unconfirmed, so at $400 every pair was vetoed by its own
+  firewall (`+21.6% > ±12%`) and nothing could ever open again.
+
+### Changed — graded beta exposure
+
+| Hedge state | Beta used | Rationale |
+|---|---|---|
+| No hedge declared | `1.00 × beta` | genuinely naked directional risk |
+| Declared, not filled | `0.35 × beta` | bounded legging risk |
+| Confirmed (both legs) | `0.05 × beta` | genuinely neutral |
+
+This keeps fix 1.5 honest (no fantasy 5% for unfilled hedges) while allowing new
+pairs to open. Verified: naked leg at $400 is **vetoed**; the same leg declared
+as a pair is **approved at $72**.
+
+### Verified
+
+- Shadow sizing by equity: $150 → $20 (13%), $400 → $72 (18%), $1,000 → $120 (12%).
+  Previously $150 → $100 (67%).
+- 73 tests passing, including three new invariants: shadow never exceeds the
+  position cap, shadow and real sizing agree, and a hedged pair survives the beta
+  cap that vetoes an equivalent naked leg.
+
+---
+
 ## [3.0.3] — 2026-10-24
 
 **Theme: a silent boot death is worse than a crash.**
