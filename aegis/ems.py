@@ -43,6 +43,11 @@ class SmartOrder:
     pair_hedge_side: Optional[str] = None
     shadow: bool = False
     cancel_reason: str = ""
+    # v3.0.5: queue modelled in USD, not contracts. Displayed level size churns on a
+    # live feed, so comparing raw qty snapshots across ticks measures noise, not queue.
+    queue_ahead_usd: float = 0.0
+    initial_queue_usd: float = 0.0
+    last_trade_marker: float = 0.0
 
 
 @dataclass
@@ -211,6 +216,9 @@ class SmartExecutionEngine:
             updated_ts=now,
             initial_top_qty=top_qty,
             queue_ahead_qty=top_qty * 0.45,
+            queue_ahead_usd=top_qty * limit_px * 0.45,
+            initial_queue_usd=max(top_qty * limit_px * 0.45, 1e-9),
+            last_trade_marker=(slot.bid_trade_usd if sig.side == "BUY" else slot.ask_trade_usd),
             btc_anchor_price=btc_mid,
             meta_prob=sig.meta_prob,
             regime=sig.regime,
@@ -294,19 +302,38 @@ class SmartExecutionEngine:
             if order.symbol != slot.symbol:
                 continue
 
+            # ---------------------------------------------------------------
+            # v3.0.5 QUEUE MODEL
+            #
+            # The previous version cancelled a maker order whenever the *displayed*
+            # top-of-book quantity fell 65% while microprice skewed against us.
+            # On a live feed (800+ msg/s) displayed size churns constantly, so that
+            # condition fired on ordinary noise: measured fill rate collapsed from
+            # 49% to 5% purely because the level size was realistic.
+            #
+            # A shrinking queue ahead of us is GOOD news — we advanced in line.
+            # What actually consumes a maker's queue is *traded volume on our side*,
+            # so we difference the monotonic aggressor counters instead.
+            # ---------------------------------------------------------------
+            best_px = slot.spot_bid if order.side == "BUY" else slot.spot_ask
+            marker = slot.bid_trade_usd if order.side == "BUY" else slot.ask_trade_usd
+            traded_usd = max(0.0, marker - order.last_trade_marker)
+            order.last_trade_marker = marker
             curr_top_qty = slot.spot_bid_qty if order.side == "BUY" else slot.spot_ask_qty
-            depletion = 1.0 - (curr_top_qty / max(order.initial_top_qty, 1e-6))
-            if depletion >= self.config.ems.toxic_queue_depletion_ratio and (now - order.created_ts) > 0.25:
-                adverse_skew = (order.side == "BUY" and slot.microprice_skew_bps < -0.5) or (
-                    order.side == "SELL" and slot.microprice_skew_bps > 0.5
+
+            if best_px > 0:
+                # Are we at, or through, the touch? Only then can resting size be consumed.
+                at_or_through = (
+                    best_px <= order.limit_price if order.side == "BUY" else best_px >= order.limit_price
                 )
-                if adverse_skew:
-                    self._trigger_toxic_cancel(
-                        order,
-                        reason=f"QUEUE_DEPLETION ({depletion*100:.0f}% vanished)",
-                        saved_bps=max(3.5, slot.spread_bps + abs(slot.microprice_skew_bps)),
-                    )
-                    continue
+                if at_or_through and traded_usd > 0:
+                    order.queue_ahead_usd = max(0.0, order.queue_ahead_usd - traded_usd)
+                    # keep the legacy contract-qty field in sync for the cockpit
+                    order.queue_ahead_qty = max(0.0, order.queue_ahead_qty * (
+                        1.0 - min(1.0, traded_usd / max(order.initial_queue_usd, 1e-9))
+                    ))
+            else:
+                at_or_through = False
 
             mp_flip = (order.side == "BUY" and slot.microprice_skew_bps <= -self.config.ems.toxic_microprice_flip_bps) or (
                 order.side == "SELL" and slot.microprice_skew_bps >= self.config.ems.toxic_microprice_flip_bps
@@ -324,16 +351,29 @@ class SmartExecutionEngine:
                 #  - latency: no fill can occur before our order could physically reach the book
                 #  - penetration: price must trade THROUGH the limit, not merely touch it
                 #  - queue: we still need the queue ahead of us to clear
+                # v3.0.5: a maker order fills when (a) our order could physically
+                # have reached the book, (b) the market is trading at or through our
+                # price, and (c) the real traded volume has cleared the queue ahead
+                # of us. Every term is observable; none is a tuned threshold.
                 age = now - order.created_ts
                 latency_ok = age >= self.paper_latency_sec
-                pen = self.paper_fill_penetration_bps / 10_000.0
-                crossed_through = (
-                    (order.side == "BUY" and slot.spot_ask <= order.limit_price * (1.0 - pen))
-                    or (order.side == "SELL" and slot.spot_bid >= order.limit_price * (1.0 + pen))
-                )
-                order.queue_ahead_qty = max(0.0, order.queue_ahead_qty - curr_top_qty * 0.14)
-                queue_cleared = order.queue_ahead_qty <= 0.0 and age >= 0.8
-                if latency_ok and crossed_through and queue_cleared:
+                queue_cleared = order.queue_ahead_usd <= 0.0 and age >= 0.8
+
+                # v3.0.5: if the venue feed carries no live trade prints (degraded /
+                # geo-fallback mode), queue consumption is unobservable. Rather than
+                # silently never filling — which would make paper mode useless — fall
+                # back to the conservative rule: the market must trade THROUGH our
+                # limit. This is strictly harder to satisfy than the full model.
+                if slot.trade_data_available:
+                    fill_ok = at_or_through and queue_cleared and traded_usd > 0
+                else:
+                    pen = self.paper_fill_penetration_bps / 10_000.0
+                    fill_ok = (
+                        (order.side == "BUY" and slot.spot_ask <= order.limit_price * (1.0 - pen))
+                        or (order.side == "SELL" and slot.spot_bid >= order.limit_price * (1.0 + pen))
+                    )
+
+                if latency_ok and fill_ok:
                     self._execute_confirmed_fill(order, fill_price=order.limit_price, liquidity="MAKER")
                     continue
 
@@ -344,7 +384,10 @@ class SmartExecutionEngine:
             if favorable_drift and order.repeg_count < 3:
                 order.limit_price = slot.spot_bid if order.side == "BUY" else slot.spot_ask
                 order.initial_top_qty = max(curr_top_qty, 1e-4)
-                order.queue_ahead_qty = order.initial_top_qty * 0.35
+                order.queue_ahead_qty = order.initial_top_qty * 0.45
+                order.queue_ahead_usd = order.initial_top_qty * order.limit_price * 0.45
+                order.initial_queue_usd = max(order.queue_ahead_usd, 1e-9)
+                order.last_trade_marker = slot.bid_trade_usd if order.side == "BUY" else slot.ask_trade_usd
                 order.repeg_count += 1
                 order.state = "REPEGGED"
                 order.updated_ts = now

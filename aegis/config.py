@@ -134,6 +134,11 @@ class EMSConfig(BaseModel):
     taker_fee_bps: float = 5.5
     repeg_drift_bps: float = 2.2
     max_resting_sec: float = 22.0
+    # DEPRECATED (v3.0.5): retained so existing configs keep loading. Displayed
+    # top-of-book size churns constantly on a live feed, so cancelling on a 65% drop
+    # measured noise, not toxicity. Queue consumption is now derived from real
+    # aggressor trade volume (see ems.on_market_tick). Do not reintroduce this as a
+    # cancel trigger.
     toxic_queue_depletion_ratio: float = 0.65
     toxic_btc_impulse_bps: float = 10.0
     toxic_microprice_flip_bps: float = 3.2

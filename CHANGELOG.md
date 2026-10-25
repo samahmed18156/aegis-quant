@@ -4,6 +4,73 @@ All notable changes to AEGIS-QUANT.
 
 ---
 
+## [3.0.5] — 2026-10-25
+
+**Theme: the paper fill model was measuring noise, not the market.**
+
+v3.0.4 went live cleanly (`coins=20`, 840 msg/s, both venues direct). But over six
+minutes the cockpit booked **6 signals, 0 fills, 6 cancels** — every order killed
+by the toxic-flow shield. My local reproduction was filling fine, which was the clue:
+this sandbox is geo-blocked and falls back to slow kline data, so the book barely
+churns. Render has a live 840 msg/s book.
+
+### Root cause (ours)
+
+The shield cancelled any maker order when *displayed* top-of-book size fell 65%:
+
+```python
+depletion = 1.0 - (curr_top_qty / order.initial_top_qty)
+if depletion >= 0.65 and adverse_skew:
+    cancel("QUEUE_DEPLETION (%d%% vanished)")
+```
+
+Two things are wrong with that.
+
+1. **Displayed level size is not a queue.** On a live feed it churns constantly as
+   orders arrive and cancel. Comparing a snapshot from post time against the current
+   snapshot across different price levels measures noise.
+2. **A shrinking queue ahead of us is favourable.** We advanced in line. Cancelling
+   because the queue got shorter is exactly backwards.
+
+Isolated proof, identical price path in every case, only level-size behaviour changed:
+
+| Top-of-book behaviour | Fill rate | Toxic cancels |
+|---|---|---|
+| Constant level size | **49.4%** | 0 |
+| Realistic churn, 200 msg/s | 15.9% | 97 |
+| Realistic churn, 800 msg/s | **5.1%** | 111 |
+
+The model's fill rate was being set by level-size noise, not by price action.
+
+### Fixed
+
+- **Queue consumption now uses real traded volume.** `MarketStateSlot` gained
+  monotonic `bid_trade_usd` / `ask_trade_usd` counters, incremented on every
+  aggressor print across all three ingest paths (Binance `aggTrade`, Bybit
+  `publicTrade`, Bybit `trades`). The EMS differences two ticks to get exactly the
+  volume that executed on our side.
+- **Queue modelled in USD, not contracts**, so a repriced level no longer corrupts
+  the arithmetic.
+- **The depletion cancel is gone.** `QUEUE_DEPLETION` no longer exists; a test now
+  fails if it returns. `toxic_queue_depletion_ratio` is documented as deprecated.
+- **Honest degraded mode.** If a feed carries no trade prints (geo-fallback), queue
+  consumption is unobservable, so the engine falls back to requiring the market to
+  trade *through* our limit — strictly harder than the full model. It never silently
+  stops filling.
+- Genuine toxicity detection is unchanged: BTC lead impulse (±10 bps) and microprice
+  flip (±3.2 bps) still cancel.
+
+### Verified
+
+- Reproduction harness: fills **9 → 97**, toxic cancels **111 → 0** on the same book.
+- Live end-to-end on a $150 account: 2 fills, $20 legs, 0 toxic misfires.
+- 80 tests passing, including six new queue-model invariants: size churn never
+  cancels, size churn alone never advances the queue, real volume does, wrong-side
+  volume does not, no fill while the market is away, and `QUEUE_DEPLETION` cannot
+  reappear in the source.
+
+---
+
 ## [3.0.4] — 2026-10-24
 
 **Theme: paper results must describe the account you will actually trade.**

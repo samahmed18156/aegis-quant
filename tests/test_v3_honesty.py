@@ -397,7 +397,7 @@ def test_edge_estimate_shrinks_low_sample(tmp_path: Path):
 def test_version_is_consistent():
     root = Path(__file__).resolve().parent.parent
     engine_src = (root / "aegis" / "engine.py").read_text(encoding="utf-8")
-    assert 'VERSION_TAG = "3.0.4"' in engine_src
+    assert 'VERSION_TAG = "3.0.5"' in engine_src
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "3.0" in readme
     assert "institutional-grade" not in readme.lower()
@@ -609,7 +609,7 @@ def test_boot_state_is_exposed_in_snapshot():
 
 
 # ----------------------------------------------------------------------
-# 8.1r  Shadow sizing must mirror real sizing (v3.0.4)
+# 8.1r  Shadow sizing must mirror real sizing (v3.0.5)
 # ----------------------------------------------------------------------
 def _mk_sig(symbol="SOLUSDT", kelly=0.10):
     from aegis.brain import AlphaSignal
@@ -700,3 +700,138 @@ def test_shadow_and_real_sizing_agree():
     v_shadow = rf_shadow.evaluate_signal(sig, slot, {}, 1000.0, 1000.0, 0.0, False)
     v_real = rf_real.evaluate_signal(sig, slot, {}, 1000.0, 1000.0, 0.0, False)
     assert v_shadow.approved_notional_usd == pytest.approx(v_real.approved_notional_usd, rel=0.01)
+
+
+# ----------------------------------------------------------------------
+# 9.  Maker queue model (v3.0.5)
+#
+# The v3.0.5 shield cancelled a resting maker order whenever the *displayed*
+# top-of-book size fell 65%. On a live feed that size churns constantly, so the
+# condition fired on noise: an identical price path filled 49% of orders when the
+# level size was held constant and only 5% when it was realistic.
+# These tests forbid that regression.
+# ----------------------------------------------------------------------
+from aegis.ems import SmartOrder, SmartExecutionEngine  # noqa: E402
+from aegis.journal import EventJournal  # noqa: E402
+
+
+def _ems_and_order(tmp_path, side="BUY", px=100.0, qty=500.0):
+    from aegis.config import ExecutionMode
+    cfg = EngineConfig(data_dir=tmp_path)
+    cfg.mode = ExecutionMode.PAPER_LIVE
+    j = EventJournal(tmp_path / "journal", tmp_path / "q.db")
+    ems = SmartExecutionEngine(cfg, j)
+    slot = _mk_slot("SOLUSDT", px)
+    slot.spot_bid_qty = qty
+    slot.spot_ask_qty = qty
+    slot.trade_data_available = True
+    order = SmartOrder(
+        client_order_id="q1", symbol="SOLUSDT", venue="BINANCE_USDM", pod="TEST",
+        side=side, intent="ENTRY", state="RESTING_MAKER",
+        limit_price=px - 0.05 if side == "BUY" else px + 0.05,
+        qty=0.1, notional_usd=10.0,
+        created_ts=time.time() - 5.0, updated_ts=time.time() - 5.0,
+        initial_top_qty=qty, queue_ahead_qty=qty * 0.45,
+        btc_anchor_price=0.0, meta_prob=0.5, regime="QUIET_RANGE",
+        stop_distance_bps=85.0, target_distance_bps=40.0, btc_beta=1.0,
+        shadow=True,
+        queue_ahead_usd=qty * (px - 0.05) * 0.45,
+        initial_queue_usd=qty * (px - 0.05) * 0.45,
+        last_trade_marker=0.0,
+        # freeze re-pegging so each test isolates the queue model
+        repeg_count=3,
+    )
+    ems.active_orders[order.client_order_id] = order
+    return ems, slot, order
+
+
+def test_displayed_size_churn_never_cancels_a_maker_order(tmp_path):
+    """The exact v3.0.5 bug: shrinking displayed size must not cancel anything."""
+    import random as _r
+    rng = _r.Random(3)
+    ems, slot, order = _ems_and_order(tmp_path)
+    for _ in range(400):
+        # wildly varying top-of-book size, price pinned at our limit, no trades
+        slot.spot_bid_qty = max(0.5, rng.lognormvariate(4.0, 1.4))
+        slot.spot_ask_qty = slot.spot_bid_qty
+        slot.spot_bid = order.limit_price
+        slot.microprice_skew_bps = -2.0
+        ems.on_market_tick(slot, btc_mid=0.0)
+    assert order.client_order_id in ems.active_orders, (
+        "displayed size churn cancelled a resting maker order — the v3.0.5 bug is back"
+    )
+    assert order.state in ("RESTING_MAKER", "REPEGGED")
+
+
+def test_shrinking_displayed_size_advances_nothing_without_trades(tmp_path):
+    """Without traded volume, the queue ahead must not magically clear."""
+    ems, slot, order = _ems_and_order(tmp_path)
+    start = order.queue_ahead_usd
+    for _ in range(200):
+        slot.spot_bid_qty = 1.0          # level looks empty
+        slot.spot_bid = order.limit_price
+        ems.on_market_tick(slot, btc_mid=0.0)
+    assert order.queue_ahead_usd == pytest.approx(start), "queue moved without any trade"
+    assert order.client_order_id in ems.active_orders
+
+
+def test_traded_volume_consumes_queue_and_fills(tmp_path):
+    """Real sell-side volume at our bid clears the queue and fills us."""
+    ems, slot, order = _ems_and_order(tmp_path)
+    slot.spot_bid = order.limit_price
+    ems.on_market_tick(slot, btc_mid=0.0)
+    need = order.queue_ahead_usd
+    assert need > 0
+
+    slot.bid_trade_usd += need * 0.5
+    ems.on_market_tick(slot, btc_mid=0.0)
+    assert "SOLUSDT" not in ems.positions, "half the queue cleared — must not fill"
+
+    slot.bid_trade_usd += need
+    ems.on_market_tick(slot, btc_mid=0.0)
+    assert "SOLUSDT" in ems.positions, "queue fully cleared at our price — must fill"
+
+
+def test_wrong_side_volume_does_not_consume_our_queue(tmp_path):
+    """Buy-side aggressor prints must not advance a resting BUY's queue."""
+    ems, slot, order = _ems_and_order(tmp_path)
+    slot.spot_bid = order.limit_price
+    ems.on_market_tick(slot, btc_mid=0.0)
+    start = order.queue_ahead_usd
+
+    for _ in range(50):
+        slot.ask_trade_usd += 10_000_000.0     # huge volume on the opposite side
+        ems.on_market_tick(slot, btc_mid=0.0)
+
+    assert order.queue_ahead_usd == pytest.approx(start)
+    assert "SOLUSDT" not in ems.positions
+
+
+def test_degraded_feed_without_trade_prints_still_fills_on_penetration(tmp_path):
+    """No live trade prints => fall back to trade-through, never to never-filling."""
+    ems, slot, order = _ems_and_order(tmp_path)
+    slot.trade_data_available = False          # degraded / geo-fallback feed
+    slot.spot_bid = order.limit_price
+    ems.on_market_tick(slot, btc_mid=0.0)
+    assert "SOLUSDT" not in ems.positions, "touch alone must not fill"
+
+    slot.spot_ask = order.limit_price * 0.9990   # 10 bps through our bid
+    ems.on_market_tick(slot, btc_mid=0.0)
+    assert "SOLUSDT" in ems.positions, "degraded feed must still be able to fill"
+
+
+def test_no_fill_when_market_is_away_from_our_price(tmp_path):
+    """Volume only counts while the market is at or through our limit."""
+    ems, slot, order = _ems_and_order(tmp_path)
+    slot.spot_bid = order.limit_price * 1.02      # market 200bps above our bid
+    for _ in range(50):
+        slot.bid_trade_usd += 10_000_000.0
+        ems.on_market_tick(slot, btc_mid=0.0)
+    assert "SOLUSDT" not in ems.positions
+    assert order.client_order_id in ems.active_orders
+
+
+def test_queue_depletion_is_no_longer_a_cancel_reason(tmp_path):
+    """QUEUE_DEPLETION must not exist anywhere in the execution engine."""
+    src = (Path(__file__).resolve().parent.parent / "aegis" / "ems.py").read_text()
+    assert "QUEUE_DEPLETION" not in src, "the noise-driven depletion cancel is back"

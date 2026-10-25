@@ -69,6 +69,14 @@ class MarketStateSlot:
     ofi_var: float = 1.0
     ofi_z: float = 0.0
 
+    # v3.0.5: monotonic aggressor-side traded volume (USD). Never decayed, so the
+    # EMS can difference two ticks and get the exact volume that executed on each
+    # side — the only honest way to model maker queue consumption.
+    bid_trade_usd: float = 0.0   # aggressor SELL: trades that hit the bid
+    ask_trade_usd: float = 0.0   # aggressor BUY:  trades that lift the ask
+    trade_data_available: bool = False   # False on degraded feeds (no live trade prints)
+    last_trade_ts: float = 0.0
+
     # Dual Cumulative Volume Delta (Spot vs Perp)
     spot_cvd_rolling: float = 0.0
     perp_cvd_rolling: float = 0.0

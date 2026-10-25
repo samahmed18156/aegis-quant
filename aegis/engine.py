@@ -24,7 +24,7 @@ from aegis.risk import PortfolioRiskFirewall
 from aegis.sensory import SensoryCortex
 from aegis.telemetry import MarkoutAndShadowTelemetry
 
-VERSION_TAG = "3.0.4"
+VERSION_TAG = "3.0.5"
 
 
 class PinRateLimiter:

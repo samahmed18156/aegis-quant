@@ -365,6 +365,7 @@ def test_maker_queue_fill_on_wide_tick_altcoin_at_best_bid(tmp_path: Path):
     trx.spot_ask_qty = 18_000.0
     trx.spread_bps = ((trx.spot_ask - trx.spot_bid) / trx.mid_price) * 10_000.0
     trx.microprice_skew_bps = 0.8
+    trx.trade_data_available = True
     btc = _build_warm_slot(ring, "BTCUSDT", 81675.0)
 
     j = EventJournal(tmp_path / "journal", tmp_path / "trx.db")
@@ -393,14 +394,22 @@ def test_maker_queue_fill_on_wide_tick_altcoin_at_best_bid(tmp_path: Path):
     assert order is not None
     order.created_ts -= 1.2  # Simulate resting >= 0.8s while queue drains
 
-    # v3.0: a maker fill requires price to trade THROUGH our limit (penetration),
-    # plus a latency floor. Merely touching the price is no longer a fill.
+    # v3.0.5: a maker fill requires (a) a latency floor, (b) the market trading at
+    # or through our limit, and (c) real traded volume clearing the queue ahead of
+    # us. Merely touching the price — or displayed size wobbling — is not a fill.
     for _ in range(6):
         ems.on_market_tick(trx, btc_mid=81675.0)
     assert "TRXUSDT" not in ems.positions, "touch alone must NOT fill (v3.0 realism)"
 
+    # Market trades through our bid, but not enough volume to clear the queue yet.
     trx.spot_ask = order.limit_price * 0.9995   # 5 bps through our bid
     trx.spot_bid = trx.spot_ask * 0.9999
+    trx.bid_trade_usd += order.queue_ahead_usd * 0.4
+    ems.on_market_tick(trx, btc_mid=81675.0)
+    assert "TRXUSDT" not in ems.positions, "partial queue consumption must NOT fill"
+
+    # Real sell-side volume finally clears the rest of the queue ahead of us.
+    trx.bid_trade_usd += order.queue_ahead_usd + 1000.0
     ems.on_market_tick(trx, btc_mid=81675.0)
 
     assert "TRXUSDT" in ems.positions and ems.positions["TRXUSDT"].side == "LONG"

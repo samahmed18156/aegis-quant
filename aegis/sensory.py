@@ -398,6 +398,12 @@ class SensoryCortex:
             is_buy = not bool(data.get("m", False))
             signed_usd = (px * qty) if is_buy else -(px * qty)
             slot.spot_cvd_rolling = slot.spot_cvd_rolling * 0.992 + signed_usd
+            if is_buy:
+                slot.ask_trade_usd += signed_usd
+            else:
+                slot.bid_trade_usd += -signed_usd
+            slot.trade_data_available = True
+            slot.last_trade_ts = time.time()
             self._ingest_trade_for_dollar_bars(slot, px, qty, is_buy)
             self._recompute_microstructure(slot, is_book_event=False)
 
@@ -483,6 +489,12 @@ class SensoryCortex:
                     is_buy = tr.get("side", "").lower() == "buy"
                     signed_usd = (px * sz) if is_buy else -(px * sz)
                     slot.perp_cvd_rolling = slot.perp_cvd_rolling * 0.992 + signed_usd
+                    if is_buy:
+                        slot.ask_trade_usd += signed_usd
+                    else:
+                        slot.bid_trade_usd += -signed_usd
+                    slot.trade_data_available = True
+                    slot.last_trade_ts = time.time()
                 self._recompute_microstructure(slot, is_book_event=False)
 
         elif source == "BYBIT_V5":
@@ -514,6 +526,12 @@ class SensoryCortex:
                     is_buy = tr.get("S") == "Buy"
                     signed_usd = (px * sz) if is_buy else -(px * sz)
                     slot.perp_cvd_rolling = slot.perp_cvd_rolling * 0.992 + signed_usd
+                    if is_buy:
+                        slot.ask_trade_usd += signed_usd
+                    else:
+                        slot.bid_trade_usd += -signed_usd
+                    slot.trade_data_available = True
+                    slot.last_trade_ts = time.time()
                 self._recompute_microstructure(slot, is_book_event=False)
 
             elif topic.startswith("allLiquidation."):
