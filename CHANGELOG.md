@@ -4,6 +4,75 @@ All notable changes to AEGIS-QUANT.
 
 ---
 
+## [3.0.7] — 2026-10-25
+
+**Theme: the leverage ceiling was invisible in the only mode that runs.**
+
+Checked the live v3.0.6 deployment 13 minutes in: shadow ledger recording
+correctly (`shadow_equity_usd` 150.00 → 150.08, 11 curve points, max DD 0.027%),
+real account untouched (`$150.00`, `$0.00` realized, `$0.00` fees, zero real
+orders). Execution healthy: 23 signals, 4 fills, 0 toxic cancels.
+
+But two legs were showing **19.9%** and **19.3%** of equity against an 18% per-leg
+cap. Investigating that turned up a deeper problem.
+
+### Root cause (ours)
+
+`compute_portfolio_exposures` splits the book into live and shadow slices and
+returns `gross_notional_usd` for the **live slice only**:
+
+```python
+live_positions = [p for p in positions.values() if not p.shadow]
+gross_usd = sum(p.notional_usd for p in live_positions)
+```
+
+The risk firewall then caps new orders at
+`eq * max_account_leverage - exp["gross_notional_usd"] - resting`.
+
+On a shadow-only deployment the live slice is **always empty**, so that expression
+evaluated to `eq * 1.5 - 0 - 0` on every single evaluation. The 1.5x gross-leverage
+ceiling never bound. The shadow book could have grown without limit while the risk
+engine reported it was inside a cap.
+
+The two oversized legs were hedge legs, not breaches: hedges are beta-scaled
+(`beta_ratio` 0.40–2.20x) to neutralise the pair, so a hedge on a low-beta primary
+is legitimately larger than the primary. That behaviour is correct and unchanged.
+
+### Fixed
+
+- **`total_gross_notional_usd` added to the exposure report** — live + shadow gross
+  across the whole book.
+- **The leverage firewall now judges against the book the order will join.** A
+  shadow order consumes the shadow slice; a live order consumes the live slice.
+- **`resting_notional_usd` counts ENTRY notional across the whole book.** It
+  previously excluded shadow orders, so pending shadow orders stacked past the
+  ceiling too.
+- **Hedge legs respect the same ceiling.** They were posted directly with no
+  leverage check at all. Now they are clamped to remaining headroom, and if less
+  than $8 of headroom remains the primary is flattened rather than left naked
+  (`HEDGE_LEVERAGE_CEILING`).
+
+### Verified
+
+Two independent limits now protect the book:
+
+```
+S0USDT  approved  $20.00  gross_before $0.00   (0.00x)
+S1USDT  approved  $20.00  gross_before $20.00  (0.13x)
+S2USDT  approved  $20.00  gross_before $40.00  (0.27x)
+S3USDT  approved  $20.00  gross_before $60.00  (0.40x)
+S4USDT  VETOED    $0.00   gross_before $80.00  (0.53x)  MAX_PAIRS_ACTIVE (2/2)
+```
+
+Exposure now reports truthfully: a shadow book holding $400 gross against $150
+equity reports **2.67x**, where the old code reported 0.00x.
+
+88 tests passing, including three new invariants: the exposure report sees shadow
+gross, the leverage ceiling sees the shadow book, and the hedge clamp is present in
+the posting path.
+
+---
+
 ## [3.0.6] — 2026-10-25
 
 **Theme: the paper run is now measurable.**

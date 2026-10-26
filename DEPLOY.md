@@ -1,4 +1,4 @@
-# AEGIS-QUANT v3.0.6 — DEPLOYMENT GUIDE (Render)
+# AEGIS-QUANT v3.0.7 — DEPLOYMENT GUIDE (Render)
 
 **Read step 1 before you push. v3.0.1 will refuse to boot if your PIN is weak.**
 

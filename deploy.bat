@@ -1,6 +1,6 @@
 @echo off
 REM ==========================================================================
-REM  AEGIS-QUANT v3.0.6 - Windows one-click deploy (bypasses ExecutionPolicy)
+REM  AEGIS-QUANT v3.0.7 - Windows one-click deploy (bypasses ExecutionPolicy)
 REM  Double-click this file, or run:  deploy.bat
 REM ==========================================================================
 setlocal EnableDelayedExpansion
@@ -8,7 +8,7 @@ cd /d "%~dp0"
 
 echo.
 echo ==========================================================
-echo    AEGIS-QUANT v3.0.6  -  DEPLOY TO RENDER
+echo    AEGIS-QUANT v3.0.7  -  DEPLOY TO RENDER
 echo ==========================================================
 echo.
 

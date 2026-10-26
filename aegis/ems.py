@@ -151,7 +151,10 @@ class SmartExecutionEngine:
 
     @property
     def resting_notional_usd(self) -> float:
-        return sum(o.notional_usd for o in self.active_orders.values() if not o.shadow and o.intent == "ENTRY")
+        # v3.0.7: count resting ENTRY notional across the whole book. Excluding
+        # shadow orders let the shadow book stack unbounded pending orders past the
+        # leverage ceiling.
+        return sum(o.notional_usd for o in self.active_orders.values() if o.intent == "ENTRY")
 
     def set_connectors(
         self,
@@ -545,6 +548,32 @@ class SmartExecutionEngine:
 
         beta_ratio = max(0.40, min(2.20, order.btc_beta / max(h_slot.btc_beta, 0.30)))
         hedge_notional = max(8.0, order.notional_usd * beta_ratio)
+
+        # v3.0.7: the hedge leg must respect the SAME gross-leverage ceiling as the
+        # primary. Previously it was posted directly without a firewall check, and
+        # because beta_ratio can reach 2.2x, a hedge could be 39.6% of equity on a
+        # single leg and push gross past the stated 1.5x cap while the risk engine
+        # believed it was still within limits.
+        try:
+            from aegis.risk import PortfolioRiskFirewall as _FW  # local import: avoid cycle
+            eq_now = max(float(self.config.risk.initial_equity_usd) + self.realized_pnl_usd, 1.0)
+            _exp = _FW(self.config).compute_portfolio_exposures(self.positions, eq_now)
+            _resting = sum(o.notional_usd for o in self.active_orders.values() if o.intent == "ENTRY")
+            headroom = max(
+                0.0,
+                eq_now * self.config.risk.max_account_leverage
+                - float(_exp.get("total_gross_notional_usd", 0.0))
+                - float(_resting),
+            )
+            if headroom < hedge_notional:
+                if headroom < 8.0:
+                    # No room to hedge => do not run a naked leg. Fail closed.
+                    self._flatten_unhedged_primary(order, reason="HEDGE_LEVERAGE_CEILING")
+                    return
+                hedge_notional = headroom
+        except Exception:
+            # Never let bookkeeping stop a hedge: an unhedged leg is the bigger risk.
+            pass
         # Post-only at the touch (we are the maker). Never crosses the book.
         limit_px = h_slot.spot_bid if order.pair_hedge_side == "BUY" else h_slot.spot_ask
         if limit_px <= 0:

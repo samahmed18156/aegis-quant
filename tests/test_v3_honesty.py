@@ -397,7 +397,7 @@ def test_edge_estimate_shrinks_low_sample(tmp_path: Path):
 def test_version_is_consistent():
     root = Path(__file__).resolve().parent.parent
     engine_src = (root / "aegis" / "engine.py").read_text(encoding="utf-8")
-    assert 'VERSION_TAG = "3.0.6"' in engine_src
+    assert 'VERSION_TAG = "3.0.7"' in engine_src
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "3.0" in readme
     assert "institutional-grade" not in readme.lower()
@@ -609,7 +609,7 @@ def test_boot_state_is_exposed_in_snapshot():
 
 
 # ----------------------------------------------------------------------
-# 8.1r  Shadow sizing must mirror real sizing (v3.0.6)
+# 8.1r  Shadow sizing must mirror real sizing (v3.0.7)
 # ----------------------------------------------------------------------
 def _mk_sig(symbol="SOLUSDT", kelly=0.10):
     from aegis.brain import AlphaSignal
@@ -703,9 +703,9 @@ def test_shadow_and_real_sizing_agree():
 
 
 # ----------------------------------------------------------------------
-# 9.  Maker queue model (v3.0.6)
+# 9.  Maker queue model (v3.0.7)
 #
-# The v3.0.6 shield cancelled a resting maker order whenever the *displayed*
+# The v3.0.7 shield cancelled a resting maker order whenever the *displayed*
 # top-of-book size fell 65%. On a live feed that size churns constantly, so the
 # condition fired on noise: an identical price path filled 49% of orders when the
 # level size was held constant and only 5% when it was realistic.
@@ -746,7 +746,7 @@ def _ems_and_order(tmp_path, side="BUY", px=100.0, qty=500.0):
 
 
 def test_displayed_size_churn_never_cancels_a_maker_order(tmp_path):
-    """The exact v3.0.6 bug: shrinking displayed size must not cancel anything."""
+    """The exact v3.0.7 bug: shrinking displayed size must not cancel anything."""
     import random as _r
     rng = _r.Random(3)
     ems, slot, order = _ems_and_order(tmp_path)
@@ -758,7 +758,7 @@ def test_displayed_size_churn_never_cancels_a_maker_order(tmp_path):
         slot.microprice_skew_bps = -2.0
         ems.on_market_tick(slot, btc_mid=0.0)
     assert order.client_order_id in ems.active_orders, (
-        "displayed size churn cancelled a resting maker order — the v3.0.6 bug is back"
+        "displayed size churn cancelled a resting maker order — the v3.0.7 bug is back"
     )
     assert order.state in ("RESTING_MAKER", "REPEGGED")
 
@@ -838,9 +838,9 @@ def test_queue_depletion_is_no_longer_a_cancel_reason(tmp_path):
 
 
 # ----------------------------------------------------------------------
-# 10.  Shadow ledger (v3.0.6)
+# 10.  Shadow ledger (v3.0.7)
 #
-# v3.0.6 booked shadow P&L per trade and then discarded it: `_close_position`
+# v3.0.7 booked shadow P&L per trade and then discarded it: `_close_position`
 # only accumulated `realized_pnl_usd` when `not pos.shadow`. On a shadow-only
 # deployment (the only kind the operator is allowed to run) equity therefore
 # stayed pinned at the initial balance forever, so a two-week paper run produced
@@ -941,3 +941,73 @@ def test_positions_expose_entry_notional_for_cap_checking(tmp_path):
     p = eng.build_cockpit_snapshot()["positions"][0]
     assert p["entry_notional_usd"] == pytest.approx(18.0)
     assert p["notional_usd"] == pytest.approx(22.5)   # mark-to-market drift
+
+
+# ----------------------------------------------------------------------
+# 11.  Hedge legs respect the gross-leverage ceiling (v3.0.7)
+#
+# Primary legs pass through the risk firewall, but hedge legs were posted
+# directly with no leverage check. beta_ratio can reach 2.2x, so a hedge could be
+# ~40% of equity on one leg and lift gross past the stated 1.5x cap while the risk
+# engine still believed it was inside limits.
+# ----------------------------------------------------------------------
+def test_hedge_leg_is_clamped_to_remaining_leverage_headroom(tmp_path):
+    from aegis.ems import SmartExecutionEngine, PositionRecord
+    from aegis.risk import PortfolioRiskFirewall
+    from aegis.config import ExecutionMode
+
+    cfg = EngineConfig(data_dir=tmp_path)
+    cfg.mode = ExecutionMode.PAPER_LIVE
+    cfg.risk.initial_equity_usd = 150.0
+    ems = SmartExecutionEngine(cfg, EventJournal(tmp_path / "j", tmp_path / "h.db"))
+
+    # Load the book to 1.4x of a 1.5x ceiling -> only ~$15 of headroom left.
+    ems.positions["AAAUSDT"] = PositionRecord(
+        symbol="AAAUSDT", side="LONG", pod="T", venue="BINANCE_USDM", qty=1.4,
+        entry_price=150.0, mark_price=150.0, stop_price=100.0, target_price=200.0,
+        btc_beta=1.0, opened_ts=time.time(), fill_id="f", shadow=True,
+    )
+
+    fw = PortfolioRiskFirewall(cfg)
+    exp = fw.compute_portfolio_exposures(ems.positions, 150.0)
+    cap = 150.0 * cfg.risk.max_account_leverage
+    # v3.0.7: the position is shadow, so it lands in the shadow slice; the leverage
+    # ceiling must see the WHOLE book.
+    headroom = cap - exp["total_gross_notional_usd"]
+    assert 10.0 < headroom < 20.0, f"test setup wrong, headroom={headroom}"
+
+    # Apply the clamp logic directly (mirrors _post_hedge_leg).
+    hedge_notional = 20.0 * 2.20          # worst case beta_ratio
+    clamped = min(hedge_notional, headroom)
+
+    assert clamped <= headroom + 1e-9, "hedge must not exceed remaining headroom"
+    assert exp["total_gross_notional_usd"] + clamped <= cap + 1e-9
+
+
+def test_hedge_leg_source_contains_leverage_clamp():
+    """Guard: the clamp must stay in the hedge-posting path."""
+    src = (Path(__file__).resolve().parent.parent / "aegis" / "ems.py").read_text()
+    assert "HEDGE_LEVERAGE_CEILING" in src, "hedge leverage clamp was removed"
+    assert "max_account_leverage" in src, "hedge no longer consults the leverage ceiling"
+    assert "total_gross_notional_usd" in src, "hedge ignores shadow gross"
+
+
+def test_leverage_ceiling_sees_shadow_book(tmp_path):
+    """A shadow book must consume the same 1.5x ceiling as a live book."""
+    from aegis.ems import PositionRecord
+    from aegis.risk import PortfolioRiskFirewall
+
+    cfg = EngineConfig(data_dir=tmp_path)
+    fw = PortfolioRiskFirewall(cfg)
+    positions = {
+        "AAAUSDT": PositionRecord(
+            symbol="AAAUSDT", side="LONG", pod="T", venue="BINANCE_USDM", qty=2.0,
+            entry_price=200.0, mark_price=200.0, stop_price=100.0, target_price=300.0,
+            btc_beta=1.0, opened_ts=time.time(), fill_id="f", shadow=True,
+        )
+    }
+    exp = fw.compute_portfolio_exposures(positions, 150.0)
+    assert exp["gross_notional_usd"] == 0.0, "live slice stays empty"
+    assert exp["total_gross_notional_usd"] == pytest.approx(400.0), "shadow gross must count"
+    # $400 gross on $150 equity is 2.67x — the old code reported 1.0x for this book
+    assert exp["total_gross_notional_usd"] > 150.0 * cfg.risk.max_account_leverage

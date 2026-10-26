@@ -108,6 +108,10 @@ class PortfolioRiskFirewall:
             "shadow_gross_notional_usd": round(shadow_gross, 2),
             "shadow_net_btc_beta_pct": round(shadow_beta_usd / eq, 4),
             "shadow_unrealized_pnl_usd": round(shadow_upnl, 2),
+            # v3.0.7: gross across the WHOLE book. On a shadow-only deployment the
+            # live slice is empty, so using gross_notional_usd alone made the 1.5x
+            # leverage ceiling invisible and the shadow book could grow unbounded.
+            "total_gross_notional_usd": round(gross_usd + shadow_gross, 2),
         }
 
     def _hedge_leg_confirmed(self, positions: Dict[str, PositionRecord], pair_group_id: Optional[str]) -> bool:
@@ -219,7 +223,11 @@ class PortfolioRiskFirewall:
         # 7. Gross Account Leverage & Net BTC Beta Correlation Firewall
         min_notional_floor = 11.0 if eq < 400.0 else 50.0
         exp = self.compute_portfolio_exposures(positions, eq)
-        avail_notional = max(0.0, eq * inv.max_account_leverage - exp["gross_notional_usd"] - resting_notional_usd)
+        # v3.0.7: judge available leverage against the book this order will join.
+        # A shadow order adds gross to the shadow book, which the live-only
+        # gross_notional_usd figure ignored entirely.
+        book_gross = exp["total_gross_notional_usd"] if pod_is_shadow else exp["gross_notional_usd"]
+        avail_notional = max(0.0, eq * inv.max_account_leverage - book_gross - resting_notional_usd)
         target_notional = min(target_notional, avail_notional)
         if target_notional < min_notional_floor:
             self._bump_veto("MAX_LEVERAGE_CEILING")

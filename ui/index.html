@@ -434,7 +434,7 @@
     <div class="brand">
       <div class="brand-mark">AQ</div>
       <div>
-        <div class="brand-title">AEGIS-QUANT <span class="muted mono" style="font-size:12px;">v3.0.6</span></div>
+        <div class="brand-title">AEGIS-QUANT <span class="muted mono" style="font-size:12px;">v3.0.7</span></div>
         <div class="brand-sub">24/7 Cloud Live Site • Singapore Mesh • PIN-Protected Controls • Fail-Closed by Design</div>
       </div>
     </div>
@@ -513,7 +513,7 @@
         </div>
 
         <div class="kpi-card">
-          <div class="kpi-label">Shadow (Paper) Equity <span class="muted" style="font-size:10px;">v3.0.6</span></div>
+          <div class="kpi-label">Shadow (Paper) Equity <span class="muted" style="font-size:10px;">v3.0.7</span></div>
           <div class="kpi-value" id="kpiShadowEq">$150.00</div>
           <div class="kpi-sub" id="kpiShadowSub">Paper: +0.00% | W/L 0/0 (0%) | PF — | MaxDD 0%</div>
         </div>
@@ -1327,7 +1327,7 @@ https://aegis-quant-live-4xjk.onrender.com/api/health
       document.getElementById("kpiMakerSub").textContent =
         `Saved vs Taker | Maker Ratio: ${ex.maker_ratio_pct}% (${ex.maker_fills} fills)`;
 
-      // v3.0.6 SHADOW PERFORMANCE — the only measurable result on a shadow-only run
+      // v3.0.7 SHADOW PERFORMANCE — the only measurable result on a shadow-only run
       const seEl = document.getElementById("kpiShadowEq");
       if (seEl) {
         const sEq = Number(p.shadow_equity_usd ?? p.equity_usd);

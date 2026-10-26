@@ -1,5 +1,5 @@
 # ============================================================================
-#  AEGIS-QUANT v3.0.6 - One-Command Deploy to Render
+#  AEGIS-QUANT v3.0.7 - One-Command Deploy to Render
 #
 #  If PowerShell blocks this with "not digitally signed", run instead:
 #      powershell -ExecutionPolicy Bypass -File .\DEPLOY_NOW.ps1
@@ -11,7 +11,7 @@ $ErrorActionPreference = "Stop"
 
 Write-Host ""
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "   AEGIS-QUANT v3.0.6  ->  RENDER DEPLOY" -ForegroundColor Cyan
+Write-Host "   AEGIS-QUANT v3.0.7  ->  RENDER DEPLOY" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host ""
 
