@@ -4,6 +4,75 @@ All notable changes to AEGIS-QUANT.
 
 ---
 
+## [3.0.6] — 2026-10-25
+
+**Theme: the paper run is now measurable.**
+
+First full check of the live v3.0.5 deployment (5.4 h uptime, 1,484 msg/s,
+55.7M events, 20 coins, both venues direct):
+
+```
+signals=30  routed=54  fills=52  toxic_cancels=0
+open=4  closed=25
+equity=$150.00   pnl=$+0.0000 (+0.000%)
+```
+
+Everything executed correctly — and the account never moved. 25 closed trades
+carrying `pnl_bps` from -92.8 to +43.2 had produced exactly zero change in equity.
+
+### Root cause (ours)
+
+`_close_position` computed the P&L correctly and then discarded it:
+
+```python
+if not pos.shadow:
+    self.fees_paid_usd += exit_fee
+    self.realized_pnl_usd += net_leg_pnl
+```
+
+`realized_pnl_usd` is only accumulated for **real** positions. The operator is
+required to run shadow-only (the model is untrained, AUC 0.4967), so on the only
+configuration actually deployed, **no trade ever touched the account**. A two-week
+paper test would have produced a list of trades and no result: no equity curve, no
+drawdown, no win rate, no profit factor, and position sizing that never adapts.
+
+### Fixed
+
+- **Shadow trades book to their own ledger** — `shadow_realized_pnl_usd`, plus
+  `shadow_wins/losses` and gross profit/loss. The real ledger stays untouched
+  (shadow fills still pay no real fees and place no real orders).
+- **Shadow equity curve.** `shadow_equity_usd` = initial + booked shadow P&L + open
+  shadow P&L, sampled every 60 s into `shadow_equity_curve`.
+- **Shadow statistics in the cockpit**: `shadow_net_pnl_pct`, `shadow_win_rate_pct`,
+  `shadow_profit_factor`, `shadow_max_drawdown_pct`, and a KPI card showing all four.
+- **Survives checkpoint/restore**, so `/api/state/backup` no longer loses the paper
+  track record.
+- **Entry notional is exposed separately** (`entry_notional_usd`) because
+  `notional_usd` is mark-to-market and drifts. Cap compliance is judged at entry; a
+  leg showing 22.3% of equity was a $27 entry that had appreciated, not a breach.
+
+### Verified
+
+Five-step simulated sequence — win, win, loss, larger loss, small win:
+
+```
+                    real_eq  shadow_eq  pnl     %      W L  win%  PF    dd%
+start               150.00   150.00     0.00   0.000   0 0   0.0   —     0.00
+SOLUSDT LONG        150.00   150.52    +0.52  +0.35    1 0 100.0   —     0.00
+ETHUSDT SHORT       150.00   150.71    +0.71  +0.48    2 0 100.0   —     0.00
+AVAXUSDT LONG       150.00   149.89    -0.11  -0.07    2 1  66.7  0.87  0.55
+NEARUSDT SHORT      150.00   149.28    -0.72  -0.48    2 2  50.0  0.50  0.95
+SUIUSDT LONG        150.00   150.07    +0.07  +0.05    3 2  60.0  1.05  0.95
+```
+
+Real equity unchanged throughout — shadow results never contaminate the real ledger.
+
+85 tests passing, including five new invariants: shadow closes book to the shadow
+ledger, losses book too, the ledger survives a checkpoint roundtrip, the cockpit
+exposes all shadow statistics, and positions expose entry notional for cap checking.
+
+---
+
 ## [3.0.5] — 2026-10-25
 
 **Theme: the paper fill model was measuring noise, not the market.**

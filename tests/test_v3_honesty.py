@@ -397,7 +397,7 @@ def test_edge_estimate_shrinks_low_sample(tmp_path: Path):
 def test_version_is_consistent():
     root = Path(__file__).resolve().parent.parent
     engine_src = (root / "aegis" / "engine.py").read_text(encoding="utf-8")
-    assert 'VERSION_TAG = "3.0.5"' in engine_src
+    assert 'VERSION_TAG = "3.0.6"' in engine_src
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "3.0" in readme
     assert "institutional-grade" not in readme.lower()
@@ -609,7 +609,7 @@ def test_boot_state_is_exposed_in_snapshot():
 
 
 # ----------------------------------------------------------------------
-# 8.1r  Shadow sizing must mirror real sizing (v3.0.5)
+# 8.1r  Shadow sizing must mirror real sizing (v3.0.6)
 # ----------------------------------------------------------------------
 def _mk_sig(symbol="SOLUSDT", kelly=0.10):
     from aegis.brain import AlphaSignal
@@ -703,9 +703,9 @@ def test_shadow_and_real_sizing_agree():
 
 
 # ----------------------------------------------------------------------
-# 9.  Maker queue model (v3.0.5)
+# 9.  Maker queue model (v3.0.6)
 #
-# The v3.0.5 shield cancelled a resting maker order whenever the *displayed*
+# The v3.0.6 shield cancelled a resting maker order whenever the *displayed*
 # top-of-book size fell 65%. On a live feed that size churns constantly, so the
 # condition fired on noise: an identical price path filled 49% of orders when the
 # level size was held constant and only 5% when it was realistic.
@@ -746,7 +746,7 @@ def _ems_and_order(tmp_path, side="BUY", px=100.0, qty=500.0):
 
 
 def test_displayed_size_churn_never_cancels_a_maker_order(tmp_path):
-    """The exact v3.0.5 bug: shrinking displayed size must not cancel anything."""
+    """The exact v3.0.6 bug: shrinking displayed size must not cancel anything."""
     import random as _r
     rng = _r.Random(3)
     ems, slot, order = _ems_and_order(tmp_path)
@@ -758,7 +758,7 @@ def test_displayed_size_churn_never_cancels_a_maker_order(tmp_path):
         slot.microprice_skew_bps = -2.0
         ems.on_market_tick(slot, btc_mid=0.0)
     assert order.client_order_id in ems.active_orders, (
-        "displayed size churn cancelled a resting maker order — the v3.0.5 bug is back"
+        "displayed size churn cancelled a resting maker order — the v3.0.6 bug is back"
     )
     assert order.state in ("RESTING_MAKER", "REPEGGED")
 
@@ -835,3 +835,109 @@ def test_queue_depletion_is_no_longer_a_cancel_reason(tmp_path):
     """QUEUE_DEPLETION must not exist anywhere in the execution engine."""
     src = (Path(__file__).resolve().parent.parent / "aegis" / "ems.py").read_text()
     assert "QUEUE_DEPLETION" not in src, "the noise-driven depletion cancel is back"
+
+
+# ----------------------------------------------------------------------
+# 10.  Shadow ledger (v3.0.6)
+#
+# v3.0.6 booked shadow P&L per trade and then discarded it: `_close_position`
+# only accumulated `realized_pnl_usd` when `not pos.shadow`. On a shadow-only
+# deployment (the only kind the operator is allowed to run) equity therefore
+# stayed pinned at the initial balance forever, so a two-week paper run produced
+# a list of trades and no measurable result.
+# ----------------------------------------------------------------------
+def test_shadow_closes_are_booked_to_a_shadow_ledger(tmp_path):
+    from aegis.ems import SmartExecutionEngine, PositionRecord
+    from aegis.config import ExecutionMode
+    cfg = EngineConfig(data_dir=tmp_path)
+    cfg.mode = ExecutionMode.PAPER_LIVE
+    ems = SmartExecutionEngine(cfg, EventJournal(tmp_path / "j", tmp_path / "l.db"))
+
+    pos = PositionRecord(
+        symbol="SOLUSDT", side="LONG", pod="T", venue="BINANCE_USDM",
+        qty=0.2, entry_price=100.0, mark_price=101.0, stop_price=95.0,
+        target_price=105.0, btc_beta=1.0, opened_ts=time.time(),
+        fill_id="f1", shadow=True,
+    )
+    ems.positions["SOLUSDT"] = pos
+    ems._close_position(pos, exit_price=101.0, liquidity="TAKER", exit_reason="TEST")
+
+    # 0.2 * $1 = $0.20 gross, minus a taker fee on ~$20.2
+    assert ems.shadow_realized_pnl_usd > 0.0
+    assert ems.shadow_wins == 1
+    assert ems.realized_pnl_usd == 0.0, "shadow P&L must NOT touch the real ledger"
+    assert ems.fees_paid_usd == 0.0, "no real fees on shadow fills"
+
+
+def test_shadow_losses_are_booked_too(tmp_path):
+    from aegis.ems import SmartExecutionEngine, PositionRecord
+    from aegis.config import ExecutionMode
+    cfg = EngineConfig(data_dir=tmp_path)
+    cfg.mode = ExecutionMode.PAPER_LIVE
+    ems = SmartExecutionEngine(cfg, EventJournal(tmp_path / "j", tmp_path / "l.db"))
+    pos = PositionRecord(
+        symbol="AVAXUSDT", side="SHORT", pod="T", venue="BYBIT_V5", qty=2.0,
+        entry_price=50.0, mark_price=52.0, stop_price=55.0, target_price=45.0,
+        btc_beta=1.0, opened_ts=time.time(), fill_id="f2", shadow=True,
+    )
+    ems.positions["AVAXUSDT"] = pos
+    ems._close_position(pos, exit_price=52.0, liquidity="TAKER", exit_reason="TEST")
+
+    assert ems.shadow_realized_pnl_usd < 0.0
+    assert ems.shadow_losses == 1
+    assert ems.shadow_gross_loss > 0.0
+
+
+def test_shadow_ledger_survives_checkpoint_roundtrip(tmp_path):
+    from aegis.ems import SmartExecutionEngine
+    from aegis.config import ExecutionMode
+    cfg = EngineConfig(data_dir=tmp_path)
+    cfg.mode = ExecutionMode.PAPER_LIVE
+    a = SmartExecutionEngine(cfg, EventJournal(tmp_path / "j", tmp_path / "l.db"))
+    a.shadow_realized_pnl_usd = -1.2345
+    a.shadow_wins, a.shadow_losses = 3, 4
+    a.shadow_gross_profit, a.shadow_gross_loss = 2.0, 3.2345
+
+    b = SmartExecutionEngine(cfg, EventJournal(tmp_path / "j2", tmp_path / "l2.db"))
+    b.restore_checkpoint(a.export_checkpoint())
+
+    assert b.shadow_realized_pnl_usd == pytest.approx(-1.2345)
+    assert (b.shadow_wins, b.shadow_losses) == (3, 4)
+    assert b.shadow_gross_profit == pytest.approx(2.0)
+
+
+def test_cockpit_exposes_shadow_equity_and_stats(tmp_path):
+    from aegis.engine import AegisQuantEngine
+    cfg = EngineConfig(data_dir=tmp_path)
+    eng = AegisQuantEngine(cfg)
+    eng.ems.shadow_realized_pnl_usd = -2.5
+    eng.ems.shadow_wins, eng.ems.shadow_losses = 6, 4
+    eng.ems.shadow_gross_profit, eng.ems.shadow_gross_loss = 10.0, 12.5
+
+    snap = eng.build_cockpit_snapshot()
+    p = snap["portfolio"]
+    for k in ("shadow_realized_pnl_usd", "shadow_equity_usd", "shadow_net_pnl_pct",
+              "shadow_win_rate_pct", "shadow_profit_factor", "shadow_equity_curve",
+              "shadow_max_drawdown_pct"):
+        assert k in p, f"missing {k}"
+
+    assert p["shadow_win_rate_pct"] == pytest.approx(60.0)
+    assert p["shadow_profit_factor"] == pytest.approx(0.8)
+    assert p["shadow_realized_pnl_usd"] == pytest.approx(-2.5)
+    # real equity is untouched by shadow results
+    assert p["realized_pnl_usd"] == 0.0
+
+
+def test_positions_expose_entry_notional_for_cap_checking(tmp_path):
+    from aegis.engine import AegisQuantEngine
+    from aegis.ems import PositionRecord
+    cfg = EngineConfig(data_dir=tmp_path)
+    eng = AegisQuantEngine(cfg)
+    eng.ems.positions["SOLUSDT"] = PositionRecord(
+        symbol="SOLUSDT", side="LONG", pod="T", venue="BINANCE_USDM", qty=0.18,
+        entry_price=100.0, mark_price=125.0, stop_price=95.0, target_price=105.0,
+        btc_beta=1.0, opened_ts=time.time(), fill_id="f", shadow=True,
+    )
+    p = eng.build_cockpit_snapshot()["positions"][0]
+    assert p["entry_notional_usd"] == pytest.approx(18.0)
+    assert p["notional_usd"] == pytest.approx(22.5)   # mark-to-market drift

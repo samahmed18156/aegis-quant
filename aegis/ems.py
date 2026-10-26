@@ -127,6 +127,15 @@ class SmartExecutionEngine:
 
         # Accounting & Execution Telemetry
         self.realized_pnl_usd: float = 0.0
+        # v3.0.6: shadow P&L is booked into its OWN ledger. Previously a shadow close
+        # computed net_pnl_usd and then threw it away (`if not pos.shadow`), so a
+        # shadow-only deployment showed equity frozen at the initial balance forever
+        # and the operator had no way to measure the paper run.
+        self.shadow_realized_pnl_usd: float = 0.0
+        self.shadow_wins: int = 0
+        self.shadow_losses: int = 0
+        self.shadow_gross_profit: float = 0.0
+        self.shadow_gross_loss: float = 0.0
         self.total_maker_fills: int = 0
         self.total_taker_fills: int = 0
         self.fees_paid_usd: float = 0.0
@@ -806,6 +815,15 @@ class SmartExecutionEngine:
         net_leg_pnl = gross_pnl - exit_fee
         pnl_bps = (net_leg_pnl / max(pos.entry_price * pos.qty, 1e-9)) * 10_000.0
 
+        if pos.shadow:
+            self.shadow_realized_pnl_usd += net_leg_pnl
+            if net_leg_pnl > 0:
+                self.shadow_wins += 1
+                self.shadow_gross_profit += net_leg_pnl
+            else:
+                self.shadow_losses += 1
+                self.shadow_gross_loss += abs(net_leg_pnl)
+
         if not pos.shadow:
             self.fees_paid_usd += exit_fee
             self.realized_pnl_usd += net_leg_pnl
@@ -897,6 +915,11 @@ class SmartExecutionEngine:
     def export_checkpoint(self) -> Dict[str, Any]:
         return {
             "realized_pnl_usd": round(self.realized_pnl_usd, 6),
+            "shadow_realized_pnl_usd": round(self.shadow_realized_pnl_usd, 6),
+            "shadow_wins": self.shadow_wins,
+            "shadow_losses": self.shadow_losses,
+            "shadow_gross_profit": round(self.shadow_gross_profit, 6),
+            "shadow_gross_loss": round(self.shadow_gross_loss, 6),
             "total_maker_fills": int(self.total_maker_fills),
             "total_taker_fills": int(self.total_taker_fills),
             "fees_paid_usd": round(self.fees_paid_usd, 6),
@@ -961,6 +984,11 @@ class SmartExecutionEngine:
         if not isinstance(data, dict):
             return
         self.realized_pnl_usd = float(data.get("realized_pnl_usd", 0.0))
+        self.shadow_realized_pnl_usd = float(data.get("shadow_realized_pnl_usd", 0.0))
+        self.shadow_wins = int(data.get("shadow_wins", 0))
+        self.shadow_losses = int(data.get("shadow_losses", 0))
+        self.shadow_gross_profit = float(data.get("shadow_gross_profit", 0.0))
+        self.shadow_gross_loss = float(data.get("shadow_gross_loss", 0.0))
         self.total_maker_fills = int(data.get("total_maker_fills", 0))
         self.total_taker_fills = int(data.get("total_taker_fills", 0))
         self.fees_paid_usd = float(data.get("fees_paid_usd", 0.0))

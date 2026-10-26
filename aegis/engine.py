@@ -24,7 +24,7 @@ from aegis.risk import PortfolioRiskFirewall
 from aegis.sensory import SensoryCortex
 from aegis.telemetry import MarkoutAndShadowTelemetry
 
-VERSION_TAG = "3.0.5"
+VERSION_TAG = "3.0.6"
 
 
 class PinRateLimiter:
@@ -119,6 +119,11 @@ class AegisQuantEngine:
         self.signal_feed: Deque[Dict[str, Any]] = deque(maxlen=80)
         self.equity_history: Deque[Dict[str, Any]] = deque(maxlen=360)
         self.high_water_24h: float = self.config.risk.initial_equity_usd
+        # v3.0.6: the shadow book gets its own equity curve so a shadow-only run is
+        # actually measurable. Real equity is untouched (no real orders are placed).
+        self.shadow_equity_history: Deque[Dict[str, Any]] = deque(maxlen=1200)
+        self.shadow_high_water: float = self.config.risk.initial_equity_usd
+        self.shadow_max_dd_pct: float = 0.0
         self.cached_backtest: Optional[Dict[str, Any]] = None
         self._sentinel_proc: Optional[subprocess.Popen[Any]] = None
         self._loop_tasks: list[asyncio.Task[Any]] = []
@@ -464,6 +469,23 @@ class AegisQuantEngine:
                 }
                 self.config.heartbeat_path.write_text(json.dumps(hb), encoding="utf-8")
                 self.equity_history.append({"ts": round(now, 1), "equity": round(eq, 2)})
+                # v3.0.6: record the shadow equity curve too (every 60s to keep it light)
+                if tick_idx % 120 == 0:
+                    s_exp = self.risk.compute_portfolio_exposures(
+                        self.ems.positions, self.config.risk.initial_equity_usd
+                    )
+                    s_eq = (
+                        self.config.risk.initial_equity_usd
+                        + self.ems.shadow_realized_pnl_usd
+                        + float(s_exp.get("shadow_unrealized_pnl_usd", 0.0) or 0.0)
+                    )
+                    self.shadow_high_water = max(self.shadow_high_water, s_eq)
+                    if self.shadow_high_water > 0:
+                        self.shadow_max_dd_pct = max(
+                            self.shadow_max_dd_pct,
+                            (self.shadow_high_water - s_eq) / self.shadow_high_water * 100.0,
+                        )
+                    self.shadow_equity_history.append({"ts": round(now, 1), "equity": round(s_eq, 4)})
 
                 if self.ws_clients:
                     snap = self.build_cockpit_snapshot()
@@ -586,6 +608,19 @@ class AegisQuantEngine:
         exp = self.risk.compute_portfolio_exposures(self.ems.positions, eq)
         dd_pct = max(0.0, (self.high_water_24h - eq) / max(self.high_water_24h, 1.0)) * 100.0
 
+        # v3.0.6: shadow (paper) equity = initial + booked shadow realized + open shadow P&L
+        shadow_eq = (
+            init_eq
+            + self.ems.shadow_realized_pnl_usd
+            + float(exp.get("shadow_unrealized_pnl_usd", 0.0) or 0.0)
+        )
+        self.shadow_high_water = max(self.shadow_high_water, shadow_eq)
+        if self.shadow_high_water > 0:
+            self.shadow_max_dd_pct = max(
+                self.shadow_max_dd_pct,
+                (self.shadow_high_water - shadow_eq) / self.shadow_high_water * 100.0,
+            )
+
         sentinel_data: Dict[str, Any] = {
             "sentinel_pid_active": bool(self._sentinel_proc and self._sentinel_proc.poll() is None),
             "killswitch_active": self.config.killswitch_path.exists(),
@@ -638,6 +673,11 @@ class AegisQuantEngine:
                 "stop_price": round(p.stop_price, 6),
                 "target_price": round(p.target_price, 6),
                 "notional_usd": round(p.notional_usd, 2),
+                # v3.0.6: cap compliance is judged on ENTRY notional. Mark-to-market
+                # notional drifts with price and can exceed the cap without any rule
+                # having been broken.
+                "entry_notional_usd": round(abs(p.qty * p.entry_price), 2),
+                "entry_price": round(p.entry_price, 6),
                 "unrealized_pnl_usd": round(p.unrealized_pnl_usd, 2),
                 "unrealized_pnl_bps": round(p.unrealized_pnl_bps, 2),
                 "btc_beta": p.btc_beta,
@@ -693,6 +733,19 @@ class AegisQuantEngine:
                 "shadow_gross_notional_usd": exp.get("shadow_gross_notional_usd", 0.0),
                 "shadow_net_btc_beta_pct": round(exp.get("shadow_net_btc_beta_pct", 0.0) * 100.0, 3),
                 "shadow_unrealized_pnl_usd": exp.get("shadow_unrealized_pnl_usd", 0.0),
+                "shadow_realized_pnl_usd": round(self.ems.shadow_realized_pnl_usd, 4),
+                "shadow_equity_usd": round(shadow_eq, 2),
+                "shadow_net_pnl_pct": round(((shadow_eq / max(init_eq, 1.0)) - 1.0) * 100.0, 3),
+                "shadow_max_drawdown_pct": round(self.shadow_max_dd_pct, 3),
+                "shadow_wins": self.ems.shadow_wins,
+                "shadow_losses": self.ems.shadow_losses,
+                "shadow_win_rate_pct": round(
+                    100.0 * self.ems.shadow_wins / max(self.ems.shadow_wins + self.ems.shadow_losses, 1), 1
+                ),
+                "shadow_profit_factor": round(
+                    self.ems.shadow_gross_profit / max(self.ems.shadow_gross_loss, 1e-9), 3
+                ) if self.ems.shadow_gross_loss > 0 else None,
+                "shadow_equity_curve": list(self.shadow_equity_history)[-240:],
                 "drawdown_24h_pct": round(dd_pct, 3),
                 "max_daily_drawdown_pct": round(self.config.risk.max_daily_drawdown_pct * 100.0, 1),
                 "equity_curve": list(self.equity_history)[-120:],
