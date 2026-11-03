@@ -24,7 +24,7 @@ from aegis.risk import PortfolioRiskFirewall
 from aegis.sensory import SensoryCortex
 from aegis.telemetry import MarkoutAndShadowTelemetry
 
-VERSION_TAG = "3.0.7"
+VERSION_TAG = "3.0.8"
 
 
 class PinRateLimiter:
@@ -124,6 +124,8 @@ class AegisQuantEngine:
         self.shadow_equity_history: Deque[Dict[str, Any]] = deque(maxlen=1200)
         self.shadow_high_water: float = self.config.risk.initial_equity_usd
         self.shadow_max_dd_pct: float = 0.0
+        self.last_checkpoint_bytes: int = 0
+        self.last_cloud_save_ts: float = 0.0
         self.cached_backtest: Optional[Dict[str, Any]] = None
         self._sentinel_proc: Optional[subprocess.Popen[Any]] = None
         self._loop_tasks: list[asyncio.Task[Any]] = []
@@ -158,6 +160,11 @@ class AegisQuantEngine:
             "pod_weights": dict(self.config.pod_weights),
             "pod_shadow_mode": dict(self.brain.pod_shadow_mode),
             "equity_history": list(self.equity_history),
+            # v3.0.8: the shadow (paper) track record must survive a restart, or a
+            # multi-day paper run cannot accumulate. Render's free disk is ephemeral.
+            "shadow_equity_history": list(self.shadow_equity_history),
+            "shadow_high_water": round(self.shadow_high_water, 6),
+            "shadow_max_dd_pct": round(self.shadow_max_dd_pct, 6),
             "ems": self.ems.export_checkpoint(),
         }
 
@@ -180,15 +187,22 @@ class AegisQuantEngine:
                     self.brain.pod_shadow_mode[k] = bool(v)
         if "equity_history" in bundle and isinstance(bundle["equity_history"], list):
             self.equity_history = deque(bundle["equity_history"], maxlen=360)
+        if "shadow_equity_history" in bundle and isinstance(bundle["shadow_equity_history"], list):
+            self.shadow_equity_history = deque(bundle["shadow_equity_history"], maxlen=1200)
+        if "shadow_high_water" in bundle:
+            self.shadow_high_water = float(bundle["shadow_high_water"])
+        if "shadow_max_dd_pct" in bundle:
+            self.shadow_max_dd_pct = float(bundle["shadow_max_dd_pct"])
 
-    async def save_cloud_checkpoint(self) -> None:
+    async def save_cloud_checkpoint(self, cloud: bool = True) -> None:
         bundle = self.export_state_bundle()
         raw = json.dumps(bundle)
+        self.last_checkpoint_bytes = len(raw)
         try:
             self.config.checkpoint_path.write_text(raw, encoding="utf-8")
         except Exception:
             pass
-        if self.config.upstash_redis_url and self.config.upstash_redis_token:
+        if cloud and self.config.upstash_redis_url and self.config.upstash_redis_token:
             url = f"{self.config.upstash_redis_url.rstrip('/')}/set/aegis_quant_v25_state"
             headers = {"Authorization": f"Bearer {self.config.upstash_redis_token}"}
             try:
@@ -533,9 +547,11 @@ class AegisQuantEngine:
                     }
                 )
 
-            # Auto-checkpoint state every 20s
+            # v3.0.8: disk checkpoint every 20s (free, but ephemeral on Render).
+            # Cloud checkpoint every 5 min — Upstash free tier allows 10k commands/day
+            # and Render free allows 5GB/month egress, so 288 uploads/day is ample.
             if tick_idx % 40 == 0:
-                await self.save_cloud_checkpoint()
+                await self.save_cloud_checkpoint(cloud=(tick_idx % 600 == 0))
 
     def _training_state(self) -> Dict[str, Any]:
         """v3.0 (2.4): explicit, visible model status. UNTRAINED => shadow-only."""
@@ -710,7 +726,14 @@ class AegisQuantEngine:
         return {
             "version": VERSION_TAG,
             "pin_required": bool(self.config.admin_pin),
-            "cloud_redis_enabled": bool(self.config.upstash_redis_url and self.config.upstash_redis_token),
+            "persistence": {
+                "cloud_redis_enabled": bool(self.config.upstash_redis_url and self.config.upstash_redis_token),
+                "disk_checkpoint": self.config.checkpoint_path.exists(),
+                "checkpoint_bytes": self.last_checkpoint_bytes,
+                # On Render's free tier the local disk is wiped on every restart, so
+                # without cloud KV a multi-day paper run cannot accumulate.
+                "survives_restart": bool(self.config.upstash_redis_url and self.config.upstash_redis_token),
+            },
             "uptime_sec": round(time.time() - self.started_ts, 1),
             "mode": self.config.mode.value,
             "venue_status": self.sensory.venue_status,

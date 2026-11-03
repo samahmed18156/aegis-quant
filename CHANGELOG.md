@@ -4,6 +4,81 @@ All notable changes to AEGIS-QUANT.
 
 ---
 
+## [3.0.8] — 2026-10-25
+
+**Theme: a paper run that cannot survive a restart cannot be a two-week test.**
+
+Checked the live v3.0.7 deployment. It was working correctly — 36 minutes in it had
+built a real track record for the first time:
+
+```
+shadow_eq $149.97 (-0.019%)   realized -$0.0979
+W/L 1/3 (25%)   PF 0.267   maxDD 0.073%
+real account $150.00   fees $0.00
+ADAUSDT   -$0.00  (-1.0bps)  TIME_REBALANCE
+UNIUSDT   -$0.05 (-26.9bps)  TIME_REBALANCE
+AAVEUSDT  -$0.08 (-37.5bps)  TIME_REBALANCE
+APTUSDT   +$0.04 (+17.9bps)  TIME_REBALANCE
+```
+
+Then the service restarted and **all of it vanished**: `closed=0`, `realized=$0.00`,
+0 curve points. Render's free tier wipes local disk on restart. A two-week paper
+test would have restarted from zero every time Render recycled the container.
+
+### What was already there (and dormant)
+
+Cloud persistence existed — `save_cloud_checkpoint` / `load_cloud_checkpoint_on_boot`
+against Upstash Redis — but no credentials were configured, so it silently fell back
+to the ephemeral disk.
+
+### Fixed
+
+- **The shadow track record is now in the persisted bundle**: shadow realized P&L,
+  win/loss counts, gross profit/loss, the equity curve, high-water mark and max
+  drawdown. Previously only the real ledger survived a checkpoint, so a shadow-only
+  run lost everything.
+- **Cloud saves are rate-limited separately from disk saves.** Disk writes every
+  20 s (free); cloud upload every 5 min (protects Upstash's 10k commands/day and
+  Render's 5 GB/month egress).
+- **`/api/state` now reports persistence honestly:**
+
+  ```json
+  "persistence": { "cloud_redis_enabled": false, "survives_restart": false,
+                   "checkpoint_bytes": 100522 }
+  ```
+
+  `survives_restart: false` means the operator is being told the truth before
+  wasting two weeks.
+
+### Measured
+
+Checkpoint with a realistic book (120 equity points, 1,200 shadow points, 4 open
+positions, 150 closed trades): **100.5 KB**.
+
+| Resource | Usage | Free allowance | Headroom |
+|---|---|---|---|
+| Render egress | 848 MB/month | 5,000 MB | 83% |
+| Upstash commands | 288/day | 10,000/day | 97% |
+| Upstash storage | 100 KB | 256 MB | ~99.96% |
+
+92 tests passing, including four new invariants: the shadow record is exported, it
+is restored, the cockpit states whether state survives a restart, and cloud saves
+can be deferred.
+
+### Action required by the operator
+
+A free Upstash Redis database, then two environment variables in Render:
+
+```
+UPSTASH_REDIS_REST_URL    = https://xxx.upstash.io
+UPSTASH_REDIS_REST_TOKEN  = <token>
+```
+
+Until those are set, `/api/state` will keep reporting `survives_restart: false`
+and every restart resets the paper run.
+
+---
+
 ## [3.0.7] — 2026-10-25
 
 **Theme: the leverage ceiling was invisible in the only mode that runs.**

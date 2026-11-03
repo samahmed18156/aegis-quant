@@ -1,4 +1,4 @@
-# AEGIS-QUANT v3.0.7
+# AEGIS-QUANT v3.0.8
 
 **A crypto perp trading system that is honest about what it does and does not know.**
 

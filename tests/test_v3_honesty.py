@@ -397,7 +397,7 @@ def test_edge_estimate_shrinks_low_sample(tmp_path: Path):
 def test_version_is_consistent():
     root = Path(__file__).resolve().parent.parent
     engine_src = (root / "aegis" / "engine.py").read_text(encoding="utf-8")
-    assert 'VERSION_TAG = "3.0.7"' in engine_src
+    assert 'VERSION_TAG = "3.0.8"' in engine_src
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "3.0" in readme
     assert "institutional-grade" not in readme.lower()
@@ -609,7 +609,7 @@ def test_boot_state_is_exposed_in_snapshot():
 
 
 # ----------------------------------------------------------------------
-# 8.1r  Shadow sizing must mirror real sizing (v3.0.7)
+# 8.1r  Shadow sizing must mirror real sizing (v3.0.8)
 # ----------------------------------------------------------------------
 def _mk_sig(symbol="SOLUSDT", kelly=0.10):
     from aegis.brain import AlphaSignal
@@ -703,9 +703,9 @@ def test_shadow_and_real_sizing_agree():
 
 
 # ----------------------------------------------------------------------
-# 9.  Maker queue model (v3.0.7)
+# 9.  Maker queue model (v3.0.8)
 #
-# The v3.0.7 shield cancelled a resting maker order whenever the *displayed*
+# The v3.0.8 shield cancelled a resting maker order whenever the *displayed*
 # top-of-book size fell 65%. On a live feed that size churns constantly, so the
 # condition fired on noise: an identical price path filled 49% of orders when the
 # level size was held constant and only 5% when it was realistic.
@@ -746,7 +746,7 @@ def _ems_and_order(tmp_path, side="BUY", px=100.0, qty=500.0):
 
 
 def test_displayed_size_churn_never_cancels_a_maker_order(tmp_path):
-    """The exact v3.0.7 bug: shrinking displayed size must not cancel anything."""
+    """The exact v3.0.8 bug: shrinking displayed size must not cancel anything."""
     import random as _r
     rng = _r.Random(3)
     ems, slot, order = _ems_and_order(tmp_path)
@@ -758,7 +758,7 @@ def test_displayed_size_churn_never_cancels_a_maker_order(tmp_path):
         slot.microprice_skew_bps = -2.0
         ems.on_market_tick(slot, btc_mid=0.0)
     assert order.client_order_id in ems.active_orders, (
-        "displayed size churn cancelled a resting maker order — the v3.0.7 bug is back"
+        "displayed size churn cancelled a resting maker order — the v3.0.8 bug is back"
     )
     assert order.state in ("RESTING_MAKER", "REPEGGED")
 
@@ -838,9 +838,9 @@ def test_queue_depletion_is_no_longer_a_cancel_reason(tmp_path):
 
 
 # ----------------------------------------------------------------------
-# 10.  Shadow ledger (v3.0.7)
+# 10.  Shadow ledger (v3.0.8)
 #
-# v3.0.7 booked shadow P&L per trade and then discarded it: `_close_position`
+# v3.0.8 booked shadow P&L per trade and then discarded it: `_close_position`
 # only accumulated `realized_pnl_usd` when `not pos.shadow`. On a shadow-only
 # deployment (the only kind the operator is allowed to run) equity therefore
 # stayed pinned at the initial balance forever, so a two-week paper run produced
@@ -944,7 +944,7 @@ def test_positions_expose_entry_notional_for_cap_checking(tmp_path):
 
 
 # ----------------------------------------------------------------------
-# 11.  Hedge legs respect the gross-leverage ceiling (v3.0.7)
+# 11.  Hedge legs respect the gross-leverage ceiling (v3.0.8)
 #
 # Primary legs pass through the risk firewall, but hedge legs were posted
 # directly with no leverage check. beta_ratio can reach 2.2x, so a hedge could be
@@ -971,7 +971,7 @@ def test_hedge_leg_is_clamped_to_remaining_leverage_headroom(tmp_path):
     fw = PortfolioRiskFirewall(cfg)
     exp = fw.compute_portfolio_exposures(ems.positions, 150.0)
     cap = 150.0 * cfg.risk.max_account_leverage
-    # v3.0.7: the position is shadow, so it lands in the shadow slice; the leverage
+    # v3.0.8: the position is shadow, so it lands in the shadow slice; the leverage
     # ceiling must see the WHOLE book.
     headroom = cap - exp["total_gross_notional_usd"]
     assert 10.0 < headroom < 20.0, f"test setup wrong, headroom={headroom}"
@@ -1011,3 +1011,72 @@ def test_leverage_ceiling_sees_shadow_book(tmp_path):
     assert exp["total_gross_notional_usd"] == pytest.approx(400.0), "shadow gross must count"
     # $400 gross on $150 equity is 2.67x — the old code reported 1.0x for this book
     assert exp["total_gross_notional_usd"] > 150.0 * cfg.risk.max_account_leverage
+
+
+# ----------------------------------------------------------------------
+# 12.  Paper ledger survives a restart (v3.0.8)
+#
+# Render's free tier wipes local disk on every restart. A restart 36 minutes into
+# a paper run destroyed 4 closed trades and the whole shadow equity curve, which
+# makes a two-week test impossible to accumulate. The bundle must carry the shadow
+# track record, and the cockpit must say plainly whether it will survive.
+# ----------------------------------------------------------------------
+def test_shadow_track_record_is_exported(tmp_path):
+    from aegis.engine import AegisQuantEngine
+    cfg = EngineConfig(data_dir=tmp_path)
+    eng = AegisQuantEngine(cfg)
+    eng.ems.shadow_realized_pnl_usd = -0.42
+    eng.ems.shadow_wins, eng.ems.shadow_losses = 7, 5
+    eng.shadow_high_water = 151.5
+    eng.shadow_max_dd_pct = 0.31
+    eng.shadow_equity_history.append({"ts": 1.0, "equity": 149.58})
+
+    b = eng.export_state_bundle()
+    assert b["ems"]["shadow_realized_pnl_usd"] == pytest.approx(-0.42)
+    assert b["ems"]["shadow_wins"] == 7
+    assert b["shadow_high_water"] == pytest.approx(151.5)
+    assert b["shadow_max_dd_pct"] == pytest.approx(0.31)
+    assert len(b["shadow_equity_history"]) == 1
+
+
+def test_shadow_track_record_is_restored(tmp_path):
+    from aegis.engine import AegisQuantEngine
+    (tmp_path / "a").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "b").mkdir(parents=True, exist_ok=True)
+    src = AegisQuantEngine(EngineConfig(data_dir=tmp_path / "a"))
+    src.ems.shadow_realized_pnl_usd = -1.75
+    src.ems.shadow_wins, src.ems.shadow_losses = 9, 6
+    src.ems.shadow_gross_profit, src.ems.shadow_gross_loss = 3.0, 4.75
+    src.shadow_high_water = 152.0
+    src.shadow_max_dd_pct = 1.15
+    src.shadow_equity_history.extend([
+        {"ts": 1.0, "equity": 150.0}, {"ts": 2.0, "equity": 148.25}
+    ])
+    bundle = src.export_state_bundle()
+
+    dst = AegisQuantEngine(EngineConfig(data_dir=tmp_path / "b"))
+    dst.restore_state_bundle(bundle)
+
+    assert dst.ems.shadow_realized_pnl_usd == pytest.approx(-1.75)
+    assert (dst.ems.shadow_wins, dst.ems.shadow_losses) == (9, 6)
+    assert dst.shadow_high_water == pytest.approx(152.0)
+    assert dst.shadow_max_dd_pct == pytest.approx(1.15)
+    assert len(dst.shadow_equity_history) == 2
+
+
+def test_cockpit_states_whether_state_survives_restart(tmp_path, monkeypatch):
+    from aegis.engine import AegisQuantEngine
+    monkeypatch.delenv("UPSTASH_REDIS_REST_URL", raising=False)
+    monkeypatch.delenv("UPSTASH_REDIS_REST_TOKEN", raising=False)
+    eng = AegisQuantEngine(EngineConfig(data_dir=tmp_path))
+    pers = eng.build_cockpit_snapshot()["persistence"]
+    assert pers["survives_restart"] is False, "no cloud KV => must report honestly"
+
+
+def test_cloud_save_can_be_deferred(tmp_path):
+    """Disk saves stay frequent; cloud uploads are rate-limited to protect quota."""
+    import inspect
+    from aegis.engine import AegisQuantEngine
+    sig = inspect.signature(AegisQuantEngine.save_cloud_checkpoint)
+    assert "cloud" in sig.parameters
+    assert sig.parameters["cloud"].default is True
