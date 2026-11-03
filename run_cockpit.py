@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AEGIS-QUANT v3.0.8 — Live Trading & Telemetry Cockpit Entrypoint.
+AEGIS-QUANT v3.0.9 — Live Trading & Telemetry Cockpit Entrypoint.
 
 Starts:
   1. Cross-Exchange Sensory Cortex (Binance + Bybit perpetual WebSockets)
@@ -34,20 +34,15 @@ TAG = f"[AEGIS-QUANT v{VERSION_TAG}]"
 
 
 def _build_config() -> EngineConfig:
-    """Build config with a human-readable error if the PIN is invalid."""
-    try:
-        return EngineConfig()
-    except Exception as exc:  # pydantic ValidationError from the PIN validator
-        msg = str(exc)
-        if "PIN" in msg or "pin" in msg.lower():
-            raise SystemExit(
-                "\nSECURITY: AEGIS_PIN is invalid.\n"
-                "  Required: at least 8 characters, containing BOTH a letter and a digit.\n"
-                "  Rejected: common defaults such as 2468 / 12345678 / 00000000.\n"
-                "  Example: AEGIS_PIN=Xk7mQp2vLr9t\n\n"
-                "  Details: " + msg + "\n"
-            )
-        raise
+    """v3.0.9: build config; a bad PIN downgrades to read-only, never a crash."""
+    cfg = EngineConfig()
+    if cfg.pin_status() != "OK":
+        print(
+            f"{TAG} WARNING: {cfg.pin_problem_reason()}. "
+            "Dashboard will serve READ-ONLY; operator controls stay locked.",
+            flush=True,
+        )
+    return cfg
 
 
 def main() -> None:
@@ -64,13 +59,18 @@ def main() -> None:
         flush=True,
     )
 
-    # Fail loudly BEFORE binding if a public port is requested without a PIN.
+    # v3.0.9: warn loudly, do NOT exit. Public viewing is the product; only the
+    # controls are locked. Exiting here is what turned a missing env var into a
+    # failed deploy reported as "No open ports detected".
     if cfg.requires_public_pin():
-        raise SystemExit(
-            f"\nSECURITY: AEGIS_HOST={cfg.host} (public bind) requires AEGIS_PIN with\n"
-            "8+ characters, at least one letter and one digit.\n"
-            "Set AEGIS_PIN in your environment, or use AEGIS_HOST=127.0.0.1\n"
-            "for local-only access.\n"
+        print(
+            f"{TAG} ============================================================\n"
+            f"{TAG} READ-ONLY LOCKDOWN: {cfg.pin_problem_reason()}\n"
+            f"{TAG} Dashboard is PUBLIC and VIEWABLE.\n"
+            f"{TAG} Every control button is DISABLED until a valid AEGIS_PIN is set\n"
+            f"{TAG} (8+ chars, at least one letter and one digit).\n"
+            f"{TAG} ============================================================",
+            flush=True,
         )
 
     # Warn (but do not abort) if we look containerised yet chose loopback.

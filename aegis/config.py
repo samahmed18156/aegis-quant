@@ -163,6 +163,25 @@ class ScannerConfig(BaseModel):
     )
 
 
+def pin_problem(pin: str) -> str:
+    """Return "" if the PIN is acceptable, else a short human reason.
+
+    v3.0.9: this NEVER raises. A malformed PIN must lock the operator controls,
+    not crash the service — a crash is reported by Render as "No open ports
+    detected", which hides the real cause and takes public viewing down with it.
+    """
+    pin = (pin or "").strip()
+    if not pin:
+        return "AEGIS_PIN is not set"
+    if len(pin) < 8:
+        return "AEGIS_PIN must be at least 8 characters"
+    if pin in ("2468", "00000000", "12345678", "password"):
+        return "AEGIS_PIN is a common/default value"
+    if not any(c.isalpha() for c in pin) or not any(c.isdigit() for c in pin):
+        return "AEGIS_PIN must contain at least one letter and one digit"
+    return ""
+
+
 class SecurityConfig(BaseModel):
     """v3.0 Security hardening. Fail-closed by default."""
     bind_host: str = Field(default_factory=_default_host, validate_default=True)
@@ -178,15 +197,8 @@ class SecurityConfig(BaseModel):
     @field_validator("admin_pin", mode="after")
     @classmethod
     def _validate_pin(cls, v: str) -> str:
-        if not v:
-            return v
-        if len(v) < 8:
-            raise ValueError("AEGIS_PIN must be at least 8 characters")
-        if v == "2468" or v == "00000000" or v == "12345678":
-            raise ValueError("AEGIS_PIN must not be a default/common value")
-        if not re.search(r"[A-Za-z]", v) or not re.search(r"\d", v):
-            raise ValueError("AEGIS_PIN must contain at least one letter and one digit")
-        return v
+        # v3.0.9: no raising. Weak/absent PIN => controls locked, service stays up.
+        return (v or "").strip()
 
 
 class EngineConfig(BaseModel):
@@ -199,18 +211,9 @@ class EngineConfig(BaseModel):
     @field_validator("admin_pin", mode="after")
     @classmethod
     def _validate_pin_engine(cls, v: str) -> str:
-        """Same strength rules as SecurityConfig — enforced even for env-provided values."""
-        if not v:
-            return v
-        if len(v) < 8:
-            raise ValueError("AEGIS_PIN must be at least 8 characters")
-        if v in ("2468", "12345678", "00000000", "password"):
-            raise ValueError("AEGIS_PIN must not be a common/default value")
-        if not any(c.isalpha() for c in v):
-            raise ValueError("AEGIS_PIN must contain at least one letter")
-        if not any(c.isdigit() for c in v):
-            raise ValueError("AEGIS_PIN must contain at least one digit")
-        return v
+        # v3.0.9: same rules as SecurityConfig, enforced via pin_status() at use
+        # time instead of raising at import/config time.
+        return (v or "").strip()
     upstash_redis_url: str = Field(default_factory=lambda: os.getenv("UPSTASH_REDIS_REST_URL", ""))
     upstash_redis_token: str = Field(default_factory=lambda: os.getenv("UPSTASH_REDIS_REST_TOKEN", ""))
     decision_interval_ms: int = 1000
@@ -258,9 +261,26 @@ class EngineConfig(BaseModel):
     def is_public_bind(self) -> bool:
         return self.host in ("0.0.0.0", "", "*") or self.host.startswith("0.0.0.0")
 
+    def pin_status(self) -> str:
+        """'OK' | 'MISSING' | 'WEAK' — the operator-controls state."""
+        pin = (self.admin_pin or "").strip()
+        if not pin:
+            return "MISSING"
+        return "OK" if not pin_problem(pin) else "WEAK"
+
+    def pin_problem_reason(self) -> str:
+        return pin_problem(self.admin_pin)
+
+    def controls_enabled(self) -> bool:
+        return self.pin_status() == "OK"
+
     def requires_public_pin(self) -> bool:
-        """v3.0: refuse to start on a public bind without a strong PIN."""
-        return self.is_public_bind() and (not self.admin_pin or len(self.admin_pin) < self.security.pin_min_length)
+        """True when a public bind is running in read-only lockdown.
+
+        v3.0.9: this is now a REPORTING predicate, not a fatal condition. Public
+        viewing is a product requirement; only the controls are locked.
+        """
+        return self.is_public_bind() and self.pin_status() != "OK"
 
     def cors_origin(self) -> str:
         if self.security.cors_allowed_origin:

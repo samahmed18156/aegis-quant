@@ -4,6 +4,77 @@ All notable changes to AEGIS-QUANT.
 
 ---
 
+## [3.0.9] — 2026-11-03
+
+**Theme: a missing env var must never take the site down.**
+
+The v3.0.8 deploy failed on Render:
+
+```
+Set AEGIS_PIN in your environment, or use AEGIS_HOST=127.0.0.1 for local-only access.
+==> No open ports detected, continuing to scan...
+==> Exited with status 1
+```
+
+### Split verdict
+
+- **The trigger was environmental (yours).** `AEGIS_PIN` was absent from the Render
+  environment. Render also deletes dashboard env vars that are not declared in
+  `render.yaml`, which is one way it can vanish when other vars are edited.
+- **The failure mode was ours.** Three separate places aborted the process when the
+  PIN was missing or weak:
+
+  | Location | Behaviour |
+  |---|---|
+  | `SecurityConfig._validate_pin` | raised `ValueError` at config load |
+  | `run_cockpit._build_config` | `SystemExit` |
+  | `create_web_app.on_startup` | `RuntimeError` |
+
+  That is wrong by design. The requirement is *public live viewing, PIN-locked
+  controls*. Every control handler already calls `check_pin_or_reject`, and
+  `verify_pin()` returns `False` when no PIN is configured, so the controls were
+  already safe. Aborting bought nothing and cost everything: Render reported
+  "No open ports detected" — a message that points at port binding and hides the
+  real cause — and the dashboard went dark over an env-var typo.
+
+### Fixed
+
+- **PIN validation never raises.** A bad PIN sets `pin_status()` to `MISSING` or
+  `WEAK` instead of crashing. `pin_problem()` returns a human reason.
+- **Read-only lockdown.** A public bind with no usable PIN now boots normally:
+  dashboard `200`, `/api/health` `200`, `/api/state` `200`, and **every** control
+  endpoint `401 INVALID_OPERATOR_PIN`.
+- **A weak PIN can never authenticate.** `verify_pin()` refuses any PIN whose
+  `pin_status()` is not `OK`, so `AEGIS_PIN=abcdefgh` locks the controls rather
+  than silently becoming a valid credential.
+- **Visible on both surfaces.** `/api/health` gains `controls`, `pin_status` and
+  `lockdown`; `/api/state` gains a `security` block; the cockpit shows a red
+  READ-ONLY MODE banner naming the exact problem.
+- **`render.yaml` declares the Upstash vars** with `sync: false`, so a Blueprint
+  sync cannot delete them the way it may have deleted `AEGIS_PIN`.
+
+### Verified
+
+Simulated the exact Render failure — `AEGIS_HOST=0.0.0.0`, `PORT=10000`, no PIN:
+
+```
+host=0.0.0.0  pin_status=MISSING  controls=False
+/api/health          -> 200
+/ (dashboard)        -> 200   served
+/api/state           -> 200   served
+POST flatten w/ PIN  -> 401   INVALID_OPERATOR_PIN
+POST flatten no PIN  -> 401   INVALID_OPERATOR_PIN
+POST set capital     -> 401   INVALID_OPERATOR_PIN
+POST auth verify     -> 401   INVALID_PIN
+equity unchanged
+```
+
+97 tests passing, including five new invariants: PIN validation never raises, a
+weak PIN cannot unlock controls, a missing PIN reports read-only lockdown, app
+startup never raises without a PIN, and a local bind is not treated as lockdown.
+
+---
+
 ## [3.0.8] — 2026-10-25
 
 **Theme: a paper run that cannot survive a restart cannot be a two-week test.**

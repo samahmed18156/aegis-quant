@@ -24,3 +24,11 @@ services:
         value: "150"
       - key: AEGIS_CORS_ORIGINS
         sync: false
+      # v3.0.9: declared here so a Blueprint sync can never delete them. Render
+      # removes dashboard env vars that are absent from render.yaml, which is one
+      # way AEGIS_PIN disappeared. Any var the operator must set belongs here with
+      # sync: false.
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false

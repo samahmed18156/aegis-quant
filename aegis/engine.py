@@ -24,7 +24,7 @@ from aegis.risk import PortfolioRiskFirewall
 from aegis.sensory import SensoryCortex
 from aegis.telemetry import MarkoutAndShadowTelemetry
 
-VERSION_TAG = "3.0.8"
+VERSION_TAG = "3.0.9"
 
 
 class PinRateLimiter:
@@ -140,15 +140,19 @@ class AegisQuantEngine:
         self.boot_completed: bool = False
 
     def verify_pin(self, provided_pin: str) -> bool:
-        """v3.0 (6.1): no PIN configured => controls are LOCKED (fail-closed), never open."""
-        expected = (self.config.admin_pin or "").strip()
-        if not expected:
+        """v3.0 (6.1): no PIN configured => controls are LOCKED (fail-closed), never open.
+
+        v3.0.9: a WEAK PIN is treated as no PIN at all, so a typo in the Render
+        dashboard can never accidentally unlock the controls.
+        """
+        if self.config.pin_status() != "OK":
             return False
+        expected = (self.config.admin_pin or "").strip()
         return hmac.compare_digest(expected.encode("utf-8"), (provided_pin or "").strip().encode("utf-8"))
 
     @property
     def controls_enabled(self) -> bool:
-        return bool((self.config.admin_pin or "").strip())
+        return self.config.pin_status() == "OK"
 
     def export_state_bundle(self) -> Dict[str, Any]:
         return {
@@ -726,6 +730,14 @@ class AegisQuantEngine:
         return {
             "version": VERSION_TAG,
             "pin_required": bool(self.config.admin_pin),
+            "security": {
+                "pin_status": self.config.pin_status(),
+                "pin_problem": self.config.pin_problem_reason(),
+                "controls_enabled": self.controls_enabled,
+                # True => public bind with no usable PIN: dashboard readable,
+                # every operator control refused.
+                "read_only_lockdown": bool(self.config.is_public_bind() and not self.controls_enabled),
+            },
             "persistence": {
                 "cloud_redis_enabled": bool(self.config.upstash_redis_url and self.config.upstash_redis_token),
                 "disk_checkpoint": self.config.checkpoint_path.exists(),
@@ -931,6 +943,11 @@ def create_web_app(engine: AegisQuantEngine) -> web.Application:
                 "boot": engine.boot_stage,
                 "boot_ok": engine.boot_completed,
                 "boot_error": engine.boot_error[:160],
+                # v3.0.9: surface lockdown on the one endpoint a human actually
+                # checks. Previously a missing PIN looked identical to a healthy start.
+                "controls": engine.controls_enabled,
+                "pin_status": engine.config.pin_status(),
+                "lockdown": bool(engine.config.is_public_bind() and not engine.controls_enabled),
             }
         )
 
@@ -1150,12 +1167,19 @@ def create_web_app(engine: AegisQuantEngine) -> web.Application:
     app.router.add_get("/api/journal/verify", verify_journal_handler)
 
     async def on_startup(_app: web.Application) -> None:
-        # v3.0 (6.1): REFUSE to serve a public bind without a strong PIN.
+        # v3.0.9: NEVER abort the service for a missing/weak PIN.
+        #
+        # The product requirement is public read-only viewing with PIN-locked
+        # controls. Every control endpoint already calls check_pin_or_reject, and
+        # verify_pin() returns False when pin_status() != "OK", so the controls are
+        # locked regardless. Aborting here took the whole dashboard offline and made
+        # Render report "No open ports detected", which hid the real cause.
         if engine.config.is_public_bind() and not engine.controls_enabled:
-            raise RuntimeError(
-                "SECURITY: refusing to start on a public bind (0.0.0.0) without AEGIS_PIN.\n"
-                "Set AEGIS_PIN to 8+ chars containing a letter and a digit, "
-                "or bind to 127.0.0.1 for local-only use."
+            print(
+                f"[AEGIS-QUANT v{VERSION_TAG}] *** READ-ONLY LOCKDOWN *** "
+                f"{engine.config.pin_problem_reason()}. "
+                "Dashboard is viewable; all operator controls are DISABLED.",
+                flush=True,
             )
         # Non-blocking background start so HTTP port opens in <0.2s for Cloud Health Checks!
         engine._boot_task = asyncio.create_task(engine.start_background_services())

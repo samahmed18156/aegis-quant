@@ -206,9 +206,16 @@ def test_cost_sensitivity_flags_fragile_edge():
 # 8.1e  Security defaults (6.x)
 # ----------------------------------------------------------------------
 def test_weak_pins_rejected():
-    for bad in ("2468", "1234567", "00000000", "abcdefgh"):
-        with pytest.raises(Exception):
-            SecurityConfig(admin_pin=bad)
+    """Weak PINs must never be usable as credentials.
+
+    v3.0.9: rejected by pin_problem() rather than raising at construction, so a
+    dashboard typo locks controls instead of killing the service.
+    """
+    from aegis.config import pin_problem
+    for bad in ("2468", "1234567", "00000000", "abcdefgh", ""):
+        assert pin_problem(bad) != "", f"{bad!r} should be rejected"
+        assert SecurityConfig(admin_pin=bad).admin_pin == bad.strip()
+    assert pin_problem("Tr4deSafe99") == ""
 
 
 def test_strong_pin_accepted():
@@ -397,7 +404,7 @@ def test_edge_estimate_shrinks_low_sample(tmp_path: Path):
 def test_version_is_consistent():
     root = Path(__file__).resolve().parent.parent
     engine_src = (root / "aegis" / "engine.py").read_text(encoding="utf-8")
-    assert 'VERSION_TAG = "3.0.8"' in engine_src
+    assert 'VERSION_TAG = "3.0.9"' in engine_src
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "3.0" in readme
     assert "institutional-grade" not in readme.lower()
@@ -407,20 +414,24 @@ def test_version_is_consistent():
 # 8.1n  PIN validation must apply to ENV-SUPPLIED values too (regression)
 # ----------------------------------------------------------------------
 def test_env_pin_is_validated_not_just_explicit(monkeypatch):
-    """pydantic v2 skips default_factory validation unless validate_default=True.
+    """A weak env-supplied PIN must be REFUSED as a credential.
 
-    Without that flag, AEGIS_PIN=abcdefgh (8 letters, no digit) would have been
-    accepted on a PUBLIC bind — a real security hole caught during deploy prep.
+    v3.0.9: it is refused by pin_status(), not by raising at config load. Raising
+    crashed the service, so Render reported "No open ports detected" and the whole
+    dashboard went dark over a typo. The security property is unchanged: a weak PIN
+    can never unlock the controls.
     """
     from aegis.config import EngineConfig
 
-    monkeypatch.setenv("AEGIS_PIN", "abcdefgh")
-    with pytest.raises(Exception):
-        EngineConfig()
+    monkeypatch.setenv("AEGIS_PIN", "abcdefgh")   # 8 letters, no digit
+    cfg = EngineConfig()
+    assert cfg.pin_status() != "OK"
+    assert cfg.controls_enabled() is False
 
     monkeypatch.setenv("AEGIS_PIN", "1234")
-    with pytest.raises(Exception):
-        EngineConfig()
+    cfg = EngineConfig()
+    assert cfg.pin_status() != "OK"
+    assert cfg.controls_enabled() is False
 
 
 def test_paas_detection_binds_public_with_strong_pin(monkeypatch):
@@ -609,7 +620,7 @@ def test_boot_state_is_exposed_in_snapshot():
 
 
 # ----------------------------------------------------------------------
-# 8.1r  Shadow sizing must mirror real sizing (v3.0.8)
+# 8.1r  Shadow sizing must mirror real sizing (v3.0.9)
 # ----------------------------------------------------------------------
 def _mk_sig(symbol="SOLUSDT", kelly=0.10):
     from aegis.brain import AlphaSignal
@@ -703,9 +714,9 @@ def test_shadow_and_real_sizing_agree():
 
 
 # ----------------------------------------------------------------------
-# 9.  Maker queue model (v3.0.8)
+# 9.  Maker queue model (v3.0.9)
 #
-# The v3.0.8 shield cancelled a resting maker order whenever the *displayed*
+# The v3.0.9 shield cancelled a resting maker order whenever the *displayed*
 # top-of-book size fell 65%. On a live feed that size churns constantly, so the
 # condition fired on noise: an identical price path filled 49% of orders when the
 # level size was held constant and only 5% when it was realistic.
@@ -746,7 +757,7 @@ def _ems_and_order(tmp_path, side="BUY", px=100.0, qty=500.0):
 
 
 def test_displayed_size_churn_never_cancels_a_maker_order(tmp_path):
-    """The exact v3.0.8 bug: shrinking displayed size must not cancel anything."""
+    """The exact v3.0.9 bug: shrinking displayed size must not cancel anything."""
     import random as _r
     rng = _r.Random(3)
     ems, slot, order = _ems_and_order(tmp_path)
@@ -758,7 +769,7 @@ def test_displayed_size_churn_never_cancels_a_maker_order(tmp_path):
         slot.microprice_skew_bps = -2.0
         ems.on_market_tick(slot, btc_mid=0.0)
     assert order.client_order_id in ems.active_orders, (
-        "displayed size churn cancelled a resting maker order — the v3.0.8 bug is back"
+        "displayed size churn cancelled a resting maker order — the v3.0.9 bug is back"
     )
     assert order.state in ("RESTING_MAKER", "REPEGGED")
 
@@ -838,9 +849,9 @@ def test_queue_depletion_is_no_longer_a_cancel_reason(tmp_path):
 
 
 # ----------------------------------------------------------------------
-# 10.  Shadow ledger (v3.0.8)
+# 10.  Shadow ledger (v3.0.9)
 #
-# v3.0.8 booked shadow P&L per trade and then discarded it: `_close_position`
+# v3.0.9 booked shadow P&L per trade and then discarded it: `_close_position`
 # only accumulated `realized_pnl_usd` when `not pos.shadow`. On a shadow-only
 # deployment (the only kind the operator is allowed to run) equity therefore
 # stayed pinned at the initial balance forever, so a two-week paper run produced
@@ -944,7 +955,7 @@ def test_positions_expose_entry_notional_for_cap_checking(tmp_path):
 
 
 # ----------------------------------------------------------------------
-# 11.  Hedge legs respect the gross-leverage ceiling (v3.0.8)
+# 11.  Hedge legs respect the gross-leverage ceiling (v3.0.9)
 #
 # Primary legs pass through the risk firewall, but hedge legs were posted
 # directly with no leverage check. beta_ratio can reach 2.2x, so a hedge could be
@@ -971,7 +982,7 @@ def test_hedge_leg_is_clamped_to_remaining_leverage_headroom(tmp_path):
     fw = PortfolioRiskFirewall(cfg)
     exp = fw.compute_portfolio_exposures(ems.positions, 150.0)
     cap = 150.0 * cfg.risk.max_account_leverage
-    # v3.0.8: the position is shadow, so it lands in the shadow slice; the leverage
+    # v3.0.9: the position is shadow, so it lands in the shadow slice; the leverage
     # ceiling must see the WHOLE book.
     headroom = cap - exp["total_gross_notional_usd"]
     assert 10.0 < headroom < 20.0, f"test setup wrong, headroom={headroom}"
@@ -1014,7 +1025,7 @@ def test_leverage_ceiling_sees_shadow_book(tmp_path):
 
 
 # ----------------------------------------------------------------------
-# 12.  Paper ledger survives a restart (v3.0.8)
+# 12.  Paper ledger survives a restart (v3.0.9)
 #
 # Render's free tier wipes local disk on every restart. A restart 36 minutes into
 # a paper run destroyed 4 closed trades and the whole shadow equity curve, which
@@ -1080,3 +1091,72 @@ def test_cloud_save_can_be_deferred(tmp_path):
     sig = inspect.signature(AegisQuantEngine.save_cloud_checkpoint)
     assert "cloud" in sig.parameters
     assert sig.parameters["cloud"].default is True
+
+
+# ----------------------------------------------------------------------
+# 13.  Read-only lockdown (v3.0.9)
+#
+# A missing AEGIS_PIN aborted the service, so Render reported "No open ports
+# detected" and took the entire public dashboard offline over an env-var typo.
+# The product requires public VIEWING with PIN-locked CONTROLS, so a bad PIN must
+# lock the controls, never the site.
+# ----------------------------------------------------------------------
+def test_pin_problem_never_raises(monkeypatch):
+    from aegis.config import EngineConfig, pin_problem
+    for pin in ("", "abc", "12345678", "abcdefgh", "00000000"):
+        monkeypatch.setenv("AEGIS_PIN", pin)
+        cfg = EngineConfig()                      # must not raise
+        assert cfg.pin_status() != "OK"
+        assert pin_problem(pin) != ""
+    monkeypatch.setenv("AEGIS_PIN", "ASdf12@#")
+    cfg = EngineConfig()
+    assert cfg.pin_status() == "OK"
+    assert cfg.controls_enabled() is True
+
+
+def test_weak_pin_cannot_unlock_controls(monkeypatch):
+    from aegis.engine import AegisQuantEngine
+    monkeypatch.setenv("AEGIS_PIN", "abcdefgh")    # 8 chars but no digit
+    cfg = EngineConfig()
+    eng = AegisQuantEngine.__new__(AegisQuantEngine)
+    eng.config = cfg
+    assert eng.verify_pin("abcdefgh") is False, "a weak PIN must never authenticate"
+    assert eng.controls_enabled is False
+
+
+def test_missing_pin_reports_read_only_lockdown(monkeypatch):
+    from aegis.engine import AegisQuantEngine
+    monkeypatch.setenv("AEGIS_HOST", "0.0.0.0")
+    monkeypatch.delenv("AEGIS_PIN", raising=False)
+    cfg = EngineConfig()
+    eng = AegisQuantEngine(cfg)
+    snap = eng.build_cockpit_snapshot()
+    sec = snap["security"]
+    assert sec["pin_status"] == "MISSING"
+    assert sec["controls_enabled"] is False
+    assert sec["read_only_lockdown"] is True
+
+
+def test_startup_never_raises_without_pin(monkeypatch):
+    """The web app must construct and start with a public bind and no PIN."""
+    import asyncio
+    from aegis.engine import AegisQuantEngine, create_web_app
+    monkeypatch.setenv("AEGIS_HOST", "0.0.0.0")
+    monkeypatch.delenv("AEGIS_PIN", raising=False)
+    eng = AegisQuantEngine(EngineConfig())
+    app = create_web_app(eng)
+    for cb in app.on_startup:
+        asyncio.run(cb(app))     # must not raise
+    asyncio.run(eng.shutdown())
+
+
+def test_local_bind_without_pin_is_not_lockdown(monkeypatch):
+    from aegis.engine import AegisQuantEngine
+    for k in ("RENDER", "DYNO", "FLY_APP_NAME", "RAILWAY_ENVIRONMENT", "AEGIS_HOST"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.delenv("AEGIS_PIN", raising=False)
+    cfg = EngineConfig()
+    assert cfg.host == "127.0.0.1"
+    assert cfg.is_public_bind() is False
+    eng = AegisQuantEngine(cfg)
+    assert eng.build_cockpit_snapshot()["security"]["read_only_lockdown"] is False
