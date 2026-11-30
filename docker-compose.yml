@@ -6,7 +6,8 @@ services:
     ports:
       - "127.0.0.1:8080:8080"      # v3.0: localhost-only by default
     environment:
-      AEGIS_HOST: 127.0.0.1
+      # Bind inside the container; published host port remains loopback-only above.
+      AEGIS_HOST: 0.0.0.0
       AEGIS_MODE: ${AEGIS_MODE:-PAPER_LIVE}
       AEGIS_PIN: ${AEGIS_PIN:-}
       AEGIS_INITIAL_EQUITY: ${AEGIS_INITIAL_EQUITY:-150}

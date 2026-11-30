@@ -9,9 +9,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-# v3.0: default local bind. Override AEGIS_HOST=0.0.0.0 and set AEGIS_PIN
-# in the container environment or the app will refuse to start.
-ENV AEGIS_HOST=127.0.0.1
+# In containers the process must listen on the container interface so Render and
+# Docker port forwarding can reach it. The app detects container environments and
+# binds 0.0.0.0 by default; without a valid AEGIS_PIN, operator controls stay locked.
 EXPOSE 8080
 
 HEALTHCHECK --interval=5m --timeout=10s --start-period=40s \
