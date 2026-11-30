@@ -34,37 +34,50 @@ class PinRateLimiter:
         self.max_attempts = max_attempts
         self.window_sec = window_sec
         self.lockout_sec = lockout_sec
-        self._attempts: Deque[float] = deque(maxlen=64)
-        self._locked_until: float = 0.0
+        self._attempts: Dict[str, Deque[float]] = {}
+        self._locked_until: Dict[str, float] = {}
 
-    def is_locked(self) -> bool:
-        return time.time() < self._locked_until
+    def is_locked(self, client: str = "unknown") -> bool:
+        return time.time() < self._locked_until.get(client, 0.0)
 
-    def retry_after_sec(self) -> int:
-        return max(0, int(self._locked_until - time.time()))
+    def retry_after_sec(self, client: str = "unknown") -> int:
+        return max(0, int(self._locked_until.get(client, 0.0) - time.time()))
 
-    def record_failure(self) -> None:
+    def record_failure(self, client: str = "unknown") -> None:
         now = time.time()
-        self._attempts.append(now)
-        recent = [t for t in self._attempts if now - t <= self.window_sec]
-        if len(recent) >= self.max_attempts:
-            self._locked_until = now + self.lockout_sec
+        attempts = self._attempts.setdefault(client, deque(maxlen=64))
+        attempts.append(now)
+        while attempts and now - attempts[0] > self.window_sec:
+            attempts.popleft()
+        if len(attempts) >= self.max_attempts:
+            self._locked_until[client] = now + self.lockout_sec
 
-    def reset(self) -> None:
-        self._attempts.clear()
-        self._locked_until = 0.0
+    def reset(self, client: str = "unknown") -> None:
+        self._attempts.pop(client, None)
+        self._locked_until.pop(client, None)
 
 
 class RequestRateLimiter:
     """Simple sliding-window per-IP limiter for the whole API surface."""
 
-    def __init__(self, per_minute: int = 60) -> None:
-        self.per_minute = per_minute
+    def __init__(self, per_minute: int = 60, max_clients: int = 10_000) -> None:
+        self.per_minute = max(1, per_minute)
+        self.max_clients = max(1, max_clients)
         self._hits: Dict[str, Deque[float]] = {}
 
     def allow(self, ip: str) -> bool:
         now = time.time()
-        dq = self._hits.setdefault(ip, deque(maxlen=self.per_minute + 5))
+        # Bound memory under spoofed/churning client identities. Expired buckets are
+        # reclaimed opportunistically; if full, reject new identities rather than
+        # evicting active buckets and allowing a rate-limit bypass.
+        if ip not in self._hits:
+            expired = [key for key, hits in self._hits.items() if not hits or now - hits[-1] > 60.0]
+            for key in expired:
+                self._hits.pop(key, None)
+            if len(self._hits) >= self.max_clients:
+                return False
+            self._hits[ip] = deque(maxlen=self.per_minute + 5)
+        dq = self._hits[ip]
         while dq and now - dq[0] > 60.0:
             dq.popleft()
         if len(dq) >= self.per_minute:
@@ -869,7 +882,10 @@ def create_web_app(engine: AegisQuantEngine) -> web.Application:
     @web.middleware
     async def security_middleware(request: web.Request, handler):
         # --- Rate limiting (6.3) ---
-        ip = (request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or request.remote or "unknown")
+        # Do not trust client-supplied X-Forwarded-For: unless a trusted-proxy
+        # boundary is explicitly configured it is attacker-controlled and permits
+        # rate-limit bucket spoofing. request.remote is the direct peer address.
+        ip = request.remote or "unknown"
         if request.path.startswith("/api/") and not req_limiter.allow(ip):
             return web.json_response(
                 {"ok": False, "error": "RATE_LIMITED", "message": "Too many requests."},
@@ -904,24 +920,26 @@ def create_web_app(engine: AegisQuantEngine) -> web.Application:
 
     def check_pin_or_reject(request: web.Request) -> Optional[web.Response]:
         """v3.0 (6.3): PIN lockout after repeated failures."""
-        if pin_limiter.is_locked():
+        client = request.remote or "unknown"
+        if pin_limiter.is_locked(client):
+            retry_after = pin_limiter.retry_after_sec(client)
             return web.json_response(
                 {
                     "ok": False,
                     "error": "PIN_LOCKED_OUT",
-                    "message": f"Too many failed PIN attempts. Retry in {pin_limiter.retry_after_sec()}s.",
+                    "message": f"Too many failed PIN attempts. Retry in {retry_after}s.",
                 },
                 status=429,
-                headers={"Retry-After": str(pin_limiter.retry_after_sec())},
+                headers={"Retry-After": str(retry_after)},
             )
         pin = request.headers.get("X-Aegis-Pin", "")
         if not engine.verify_pin(pin):
-            pin_limiter.record_failure()
+            pin_limiter.record_failure(client)
             return web.json_response(
                 {"ok": False, "error": "INVALID_OPERATOR_PIN", "message": "Valid Operator PIN required."},
                 status=401,
             )
-        pin_limiter.reset()
+        pin_limiter.reset(client)
         return None
 
     app = web.Application(middlewares=[security_middleware])
@@ -952,20 +970,22 @@ def create_web_app(engine: AegisQuantEngine) -> web.Application:
         )
 
     async def auth_verify_handler(request: web.Request) -> web.Response:
-        if pin_limiter.is_locked():
+        client = request.remote or "unknown"
+        if pin_limiter.is_locked(client):
             return web.json_response(
-                {"ok": False, "error": "PIN_LOCKED_OUT", "retry_after_sec": pin_limiter.retry_after_sec()},
+                {"ok": False, "error": "PIN_LOCKED_OUT", "retry_after_sec": pin_limiter.retry_after_sec(client)},
                 status=429,
             )
         body = await request.json() if request.can_read_body else {}
         pin = str(body.get("pin", "") or request.headers.get("X-Aegis-Pin", ""))
         if not engine.verify_pin(pin):
-            pin_limiter.record_failure()
+            pin_limiter.record_failure(client)
+            attempts = pin_limiter._attempts.get(client, ())
             return web.json_response(
-                {"ok": False, "error": "INVALID_PIN", "attempts_left": max(0, pin_limiter.max_attempts - len(pin_limiter._attempts))},
+                {"ok": False, "error": "INVALID_PIN", "attempts_left": max(0, pin_limiter.max_attempts - len(attempts))},
                 status=401,
             )
-        pin_limiter.reset()
+        pin_limiter.reset(client)
         return web.json_response({"ok": True})
 
     async def state_handler(_request: web.Request) -> web.Response:
