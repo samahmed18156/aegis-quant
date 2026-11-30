@@ -93,6 +93,9 @@ If you skip step 1, the bot runs **shadow-only**. That is deliberate.
 
 ## Deployment (Render free tier)
 
+This repository includes `render.yaml` as a Render Blueprint with `autoDeploy: true`.
+Once the Blueprint is connected to this GitHub repository and its production branch, each new commit to that branch triggers a Render deployment. The app needs a persistent always-on Python process for its WebSockets and background workers; Render is a better fit than Vercel's request-oriented/serverless model.
+
 ```yaml
 services:
   - type: web
