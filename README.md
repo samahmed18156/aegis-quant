@@ -36,7 +36,7 @@ No real orders. No exceptions. The dashboard shows a red banner telling you why.
 ### Security is no longer a suggestion
 - Binds `127.0.0.1` by default. A public `0.0.0.0` bind **refuses to start** without a strong PIN.
 - PIN rules: ≥8 chars, must contain a letter and a digit, common defaults rejected.
-- CORS locked to same-origin or an explicit allowlist. Rate limiting + PIN lockout. Security headers.
+- CORS locked to same-origin or an explicit allowlist. API rate limiting uses the direct peer address (client-supplied `X-Forwarded-For` is ignored); PIN lockout is isolated per peer so one client cannot lock out every operator. Rate-limit buckets have a bounded client table. Security headers.
 - **`/api/config/keys` removed.** Credentials come from environment variables only.
 
 ---
